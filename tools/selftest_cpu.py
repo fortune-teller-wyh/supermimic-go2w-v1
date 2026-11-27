@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: MIT
+"""Pure CPU numerical & gradient self-test for supermimic_go2w (no Isaac Sim required)."""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+import torch
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from supermimic_go2w.buffer import RareWindowArchive, ReplayBuffer  # noqa: E402
+from supermimic_go2w.command import CMD_DIM, CommandLib  # noqa: E402
+from supermimic_go2w.mdp import MDP, RewardCfg, compute_back_acceleration, normalize_xi  # noqa: E402
+from supermimic_go2w.networks import Critic, Policy, WorldModel  # noqa: E402
+from supermimic_go2w.rotations import mat_to_quat, quat_to_mat, so3_exp, so3_log, yaw_mat  # noqa: E402
+from supermimic_go2w.spec import CANONICAL_JOINTS, CONTROL_DT, build_spec, default_joint_pos_for_names  # noqa: E402
+
+
+def test_rotations() -> None:
+    torch.manual_seed(0)
+    rv = torch.randn(32, 3) * 0.8
+    R = so3_exp(rv)
+    # Orthogonality
+    I = torch.eye(3).expand(32, 3, 3)
+    assert torch.allclose(R @ R.transpose(-1, -2), I, atol=1e-5)
+    # Round-trip quat and log
+    assert torch.allclose(quat_to_mat(mat_to_quat(R)), R, atol=1e-5)
+    assert torch.allclose(so3_log(R), rv, atol=1e-4)
+    # yaw_mat extracts pure z-rotation
+    yaw_ang = torch.linspace(-math.pi, math.pi, 16)
+    Rz = so3_exp(torch.stack((torch.zeros_like(yaw_ang), torch.zeros_like(yaw_ang), yaw_ang), -1))
+    assert torch.allclose(yaw_mat(Rz), Rz, atol=1e-5)
+    print("[PASS] rotations")
+
+
+def test_back_acceleration_physics() -> None:
+    """Verify rigid-body formula a_P = a_O + alpha x r + omega x (omega x r) on exact analytical cases."""
+    dt = CONTROL_DT
+    h = 0.06
+    r_back = torch.tensor([0.0, 0.0, h])
+    I = torch.eye(3).unsqueeze(0)
+    z3 = torch.zeros(1, 3)
+    q = torch.zeros(1, 12)
+    qd = torch.zeros(1, 16)
+
+    # Case 1: Pure linear acceleration a_base = [1.5, -0.5, 2.0]
+    a_true = torch.tensor([[1.5, -0.5, 2.0]])
+    S0 = (z3, I, z3, z3, q, qd)
+    S1 = (z3, I, a_true * dt, z3, q, qd)
+    a_back_h, alpha_b, _ = compute_back_acceleration(S0, S1, r_back, dt=dt)
+    assert torch.allclose(a_back_h, a_true, atol=1e-5), a_back_h
+    assert torch.allclose(alpha_b, z3, atol=1e-5)
+
+    # Case 2: Pure pitch angular acceleration alpha_y = 10 rad/s^2 (starting from omega=0 -> omega1 = 0.2)
+    # Tangential: alpha x r = [0, 10, 0] x [0, 0, h] = [10*h, 0, 0]
+    # Centripetal: w_mid = [0, 0.1, 0], w x (w x r) = [0, 0, -0.01*h]
+    w1 = torch.tensor([[0.0, 10.0 * dt, 0.0]])
+    S0 = (z3, I, z3, z3, q, qd)
+    S1 = (z3, I, z3, w1, q, qd)
+    a_back_h, alpha_b, _ = compute_back_acceleration(S0, S1, r_back, dt=dt)
+    expected = torch.tensor([[10.0 * h, 0.0, -((5.0 * dt) ** 2) * h]])
+    assert torch.allclose(a_back_h, expected, atol=1e-5), (a_back_h, expected)
+    assert torch.allclose(alpha_b, torch.tensor([[0.0, 10.0, 0.0]]), atol=1e-4)
+
+    # Case 3: Pure constant yaw rate omega_z = 2.0 rad/s with r_back on z-axis -> zero back accel!
+    wz = torch.tensor([[0.0, 0.0, 2.0]])
+    S0 = (z3, I, z3, wz, q, qd)
+    S1 = (z3, I, z3, wz, q, qd)
+    a_back_h, _, _ = compute_back_acceleration(S0, S1, r_back, dt=dt)
+    assert torch.allclose(a_back_h, z3, atol=1e-6), a_back_h
+    print("[PASS] back_acceleration_physics")
+
+
+def test_command_lib() -> None:
+    cmd = CommandLib.random("cpu", num_clips=8, clip_frames=400, seed=42)
+    assert cmd.cmd.shape == (8 * 400, CMD_DIM)
+    assert cmd.acc_ref.shape == (8 * 400, 3)
+    # Centripetal check on eval_suite slalom_turn clip (clip 2): ay_ref == vx * wz
+    ev = CommandLib.eval_suite(0.40, "cpu")
+    s = int(ev.clip_start[2]) + 100
+    vx, _, wz, _ = ev.cmd[s]
+    assert abs(float(ev.acc_ref[s, 1]) - float(vx * wz)) < 1e-4
+    g = ev.goal(torch.tensor([0, 10, 399]), K=10)
+    assert g.shape == (3, 40)
+    print("[PASS] command_lib")
+
+
+def test_wm_bptt_and_buffer() -> None:
+    torch.manual_seed(1)
+    spec = build_spec(CANONICAL_JOINTS)
+    assert spec.nq == 12 and spec.nd == 16 and spec.na == 16
+    default_q = default_joint_pos_for_names(CANONICAL_JOINTS, "cpu")
+    cmd = CommandLib.random("cpu", num_clips=4, clip_frames=200, seed=0)
+    mdp = MDP(spec, cmd, default_q=default_q, cfg=RewardCfg())
+    assert mdp.state_dim == 41 and mdp.wm_out_dim == 40 and mdp.obs_dim == 50
+
+    K, Hh, HZ, B = 10, 8, 6, 12
+    wm = WorldModel(mdp.inv_dim, spec.na, mdp.xi_dim, mdp.wm_out_dim, hidden=(128, 128))
+    pi = Policy(mdp.obs_dim, spec.na, CMD_DIM * K, hist=Hh, enc_hidden=(64,), dec_hidden=(128, 64))
+    critic = Critic(mdp.inv_dim + mdp.critic_extra + CMD_DIM * K, hidden=(64, 64))
+
+    # Zero-delta WorldModel step check
+    p = torch.tensor([[0.0, 0.0, 0.40]]).repeat(B, 1)
+    R = torch.eye(3).unsqueeze(0).repeat(B, 1, 1)
+    v = torch.randn(B, 3) * 0.2
+    w = torch.randn(B, 3) * 0.1
+    q = mdp.default_q_leg.unsqueeze(0).repeat(B, 1) + 0.05 * torch.randn(B, 12)
+    qd = torch.randn(B, 16) * 0.5
+    S0 = (p, R, v, w, q, qd)
+    a = torch.randn(B, 16) * 0.2
+    xi = torch.zeros(B, mdp.xi_dim)
+    xi[:, 0] = 1.0
+    xi_n = normalize_xi(xi)
+
+    S_next = wm.step(S0, a, xi_n)
+    err0 = wm.state_error(S0, S0)
+    assert err0.abs().max().item() < 1e-5
+    tgt = wm.targets(S0, S_next)
+    assert tgt.shape == (B, 40)
+
+    # Make WM weights non-zero so gradients actually pass through WM -> S_next -> a_back -> reward -> pi!
+    with torch.no_grad():
+        wm.net[-1].weight.normal_(0.0, 0.05)
+
+    f = torch.zeros(B, dtype=torch.long)
+    o0 = mdp.obs(S0, torch.zeros(B, 16))
+    o_hist = o0.unsqueeze(1).repeat(1, Hh, 1)
+    g = cmd.goal(f, K)
+    S = S0
+    a_prev = torch.zeros(B, 16)
+    a_back_0 = torch.zeros(B, 3)
+
+    S_prevs, S_nexts, As, Aps, Fs = [], [], [], [], []
+    for _ in range(HZ):
+        S_prevs.append(S)
+        Aps.append(a_prev)
+        a_cur = torch.clamp(pi(o_hist, g), -spec.action_clip, spec.action_clip)
+        S = mdp.sanitize(wm.step(S, a_cur, xi_n))
+        o1 = mdp.obs(S, a_cur)
+        o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), dim=1)
+        f = f + 1
+        g = cmd.goal(f, K)
+        S_nexts.append(S)
+        As.append(a_cur)
+        Fs.append(f)
+        a_prev = a_cur
+
+    S_prev_seq = tuple(torch.stack([St[i] for St in S_prevs], dim=0) for i in range(6))
+    S_next_seq = tuple(torch.stack([St[i] for St in S_nexts], dim=0) for i in range(6))
+    a_back_seq, _, _ = mdp.back_accel(S_prev_seq, S_next_seq)
+    a_back_prev_seq = torch.cat((a_back_0.unsqueeze(0), a_back_seq[:-1]), dim=0)
+    r, _ = mdp.reward(
+        tuple(t.flatten(0, 1) for t in S_prev_seq),
+        tuple(t.flatten(0, 1) for t in S_next_seq),
+        torch.stack(Fs).flatten(0, 1),
+        torch.stack(As).flatten(0, 1),
+        torch.stack(Aps).flatten(0, 1),
+        a_back_prev=a_back_prev_seq.flatten(0, 1),
+        terms=False,
+    )
+    d = mdp.soft_termination(tuple(t.flatten(0, 1) for t in S_next_seq))
+    v_end = critic(torch.cat((mdp.critic_features(S, f, xi_n, a_back_seq[-1]), g), dim=-1))
+    loss = -(r.view(HZ, B).sum(0) + v_end).mean() + 0.0 * d.mean()
+    loss.backward()
+
+    enc_grad = sum(p.grad.abs().sum().item() for p in pi.enc.parameters() if p.grad is not None)
+    dec_grad = sum(p.grad.abs().sum().item() for p in pi.dec.parameters() if p.grad is not None)
+    assert math.isfinite(enc_grad) and enc_grad > 0.0, f"bad enc_grad={enc_grad}"
+    assert math.isfinite(dec_grad) and dec_grad > 0.0, f"bad dec_grad={dec_grad}"
+
+    # ReplayBuffer + RareWindowArchive check
+    buf = ReplayBuffer(T=32, N=4, device="cpu", state_dim=mdp.state_dim, act_dim=spec.na, xi_dim=mdp.xi_dim)
+    arch = RareWindowArchive(capacity=64, k=8, state_dim=mdp.state_dim, act_dim=spec.na, xi_dim=mdp.xi_dim, device="cpu")
+    for step_i in range(20):
+        buf.add({
+            "s": torch.randn(4, mdp.state_dim),
+            "s1": torch.randn(4, mdp.state_dim),
+            "a": torch.randn(4, spec.na),
+            "a_prev": torch.randn(4, spec.na),
+            "a_back": torch.randn(4, 3),
+            "xi": torch.ones(4, mdp.xi_dim),
+            "r": torch.zeros(4),
+            "f": torch.full((4,), step_i, dtype=torch.long),
+            "ep_step": torch.full((4,), step_i, dtype=torch.int32),
+            "done": torch.tensor([step_i == 10, False, False, False]),
+            "term": torch.tensor([step_i == 10, False, False, False]),
+        })
+    w = buf.sample_windows(16, 8)
+    assert w["s"].shape == (16, 8, mdp.state_dim) and w["mask"].shape == (16, 8)
+    arch.add(w)
+    aw = arch.sample(8)
+    assert aw["s"].shape == (8, 8, mdp.state_dim)
+    st_s, st_h = buf.sample_starts(8, Hh)
+    assert st_s["a_back"].shape == (8, 3) and st_h["s"].shape == (8, Hh, mdp.state_dim)
+    print(f"[PASS] wm_bptt_and_buffer (enc_grad={enc_grad:.3e}, dec_grad={dec_grad:.3e})")
+
+
+if __name__ == "__main__":
+    test_rotations()
+    test_back_acceleration_physics()
+    test_command_lib()
+    test_wm_bptt_and_buffer()
+    print("ALL CPU SELFTESTS PASSED.")

@@ -1,0 +1,425 @@
+# SPDX-License-Identifier: MIT
+"""Isaac Sim 5.1 / Isaac Lab 2.3 batched simulation environment for Unitree Go2-W."""
+
+from __future__ import annotations
+
+import copy
+
+import torch
+
+import isaaclab.sim as sim_utils
+from isaaclab.assets import AssetBaseCfg
+from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
+from isaaclab.sim import SimulationContext
+from isaaclab.utils import configclass
+from robot_lab.assets.unitree import UNITREE_GO2W_CFG
+
+from .mdp import MAX_STEP_REWARD, XI_DIM
+from .rotations import mat_to_quat, quat_to_mat, so3_exp
+from .spec import ACTION_SCALE_WHEEL, CONTROL_DT, DECIMATION, SIM_DT, RobotSpec
+
+
+def _t(v):
+    return v.torch if hasattr(v, "torch") else v
+
+
+def make_material(friction: float = 1.0, combine_mode: str = "max") -> sim_utils.RigidBodyMaterialCfg:
+    """Ground material. `max` ensures full traction regardless of URDF mesh default friction."""
+    return sim_utils.RigidBodyMaterialCfg(
+        friction_combine_mode=combine_mode,
+        restitution_combine_mode="average",
+        static_friction=float(friction),
+        dynamic_friction=float(friction),
+        restitution=0.0,
+    )
+
+
+def make_sim_cfg(device: str, friction: float = 1.0) -> sim_utils.SimulationCfg:
+    return sim_utils.SimulationCfg(
+        dt=SIM_DT,
+        render_interval=DECIMATION,
+        device=device,
+        physics_material=make_material(friction),
+    )
+
+
+def make_go2w_robot_cfg():
+    cfg = copy.deepcopy(UNITREE_GO2W_CFG)
+    # Contact sensors are not needed in Stage-1 flat SuperMimic (saves PhysX overhead)
+    cfg.spawn.activate_contact_sensors = False
+    cfg.prim_path = "{ENV_REGEX_NS}/Robot"
+    return cfg
+
+
+def make_scene_cfg(num_envs: int, robot_cfg, env_spacing: float = 2.5, friction: float = 1.0):
+    @configclass
+    class _Go2WSceneCfg(InteractiveSceneCfg):
+        ground = AssetBaseCfg(
+            prim_path="/World/ground",
+            spawn=sim_utils.GroundPlaneCfg(
+                size=(400.0, 400.0),
+                physics_material=make_material(friction, combine_mode="max"),
+            ),
+        )
+        light = AssetBaseCfg(
+            prim_path="/World/light",
+            spawn=sim_utils.DomeLightCfg(intensity=2500.0, color=(0.92, 0.92, 0.95)),
+        )
+        robot = robot_cfg
+
+    kwargs = dict(num_envs=num_envs, env_spacing=env_spacing, replicate_physics=True)
+    try:
+        return _Go2WSceneCfg(**kwargs, filter_collisions=True)
+    except TypeError:
+        return _Go2WSceneCfg(**kwargs)
+
+
+def make_world(sim_cfg, num_envs: int, env_spacing: float = 2.5, friction: float = 1.0):
+    robot_cfg = make_go2w_robot_cfg()
+    sim = SimulationContext(sim_cfg)
+    scene = InteractiveScene(make_scene_cfg(num_envs, robot_cfg, env_spacing=env_spacing, friction=friction))
+    sim.reset()
+    return sim, scene, scene["robot"]
+
+
+@torch.no_grad()
+def measure_stand_height(
+    sim,
+    scene,
+    robot,
+    spec: RobotSpec,
+    z_init: float = 0.45,
+    steps: int = 100,
+    tail: int = 30,
+    verbose: bool = True,
+) -> tuple[float, float, torch.Tensor]:
+    """Hold default standing pose with zero wheel velocity and measure settled root height."""
+    N = int(getattr(robot, "num_instances", 1))
+    dev = str(getattr(robot, "device", "cuda:0"))
+    org = scene.env_origins
+    default_q = _t(robot.data.default_joint_pos)[0].clone()
+    q = default_q.unsqueeze(0).repeat(N, 1)
+    qd = torch.zeros_like(q)
+
+    pose = torch.zeros(N, 7, device=dev)
+    pose[:, :3] = org
+    pose[:, 2] = org[:, 2] + float(z_init)
+    pose[:, 3] = 1.0
+    robot.write_root_pose_to_sim(pose, env_ids=None)
+    robot.write_root_velocity_to_sim(torch.zeros(N, 6, device=dev), env_ids=None)
+    robot.write_joint_state_to_sim(q, qd, None, None)
+    scene.update(0.0)
+
+    leg_ids = list(spec.leg_idx)
+    wheel_ids = list(spec.wheel_idx)
+    leg_t = torch.tensor(leg_ids, dtype=torch.long, device=dev)
+    default_leg = default_q[leg_t].unsqueeze(0).expand(N, -1)
+    zero_wheel = torch.zeros(N, len(wheel_ids), device=dev)
+
+    zs, cos_t = [], []
+    for i in range(steps):
+        for _ in range(DECIMATION):
+            robot.set_joint_position_target(default_leg, joint_ids=leg_ids)
+            robot.set_joint_velocity_target(zero_wheel, joint_ids=wheel_ids)
+            scene.write_data_to_sim()
+            sim.step(render=False)
+            scene.update(SIM_DT)
+        if i >= steps - tail:
+            d = robot.data
+            p_w = _t(d.root_link_pose_w) if hasattr(d, "root_link_pose_w") else _t(d.root_pose_w)
+            zs.append(p_w[:, 2] - org[:, 2])
+            cos_t.append(quat_to_mat(p_w[:, 3:7])[:, 2, 2])
+
+    z_t = torch.stack(zs)
+    c_t = torch.stack(cos_t)
+    z = float(z_t.median(dim=0).values.mean()) if N > 1 else float(z_t.median())
+    c = float(c_t.mean())
+    q_settled = _t(robot.data.joint_pos)[0].clone()
+    if verbose:
+        print(f"[settle] after {steps} steps: z_stand={z:.4f} m (z_init={z_init:.3f}), upright cos={c:.4f}", flush=True)
+    return z, c, q_settled
+
+
+class Go2WSim:
+    """Vectorized Go2-W simulation wrapper with SuperMimic state/reward/bin-resampling API."""
+
+    def __init__(
+        self,
+        sim,
+        scene,
+        robot,
+        spec: RobotSpec,
+        cmd,
+        mdp,
+        gamma: float = 0.99,
+        eval_mode: bool = False,
+        max_episode_steps: int = 500,
+        reset_noise: bool = True,
+        z_stand: float = 0.40,
+        friction: float = 1.0,
+        com_random: tuple[float, float, float] = (0.02, 0.02, 0.02),
+        verbose: bool = True,
+    ):
+        self.sim = sim
+        self.scene = scene
+        self.robot = robot
+        self.spec = spec
+        self.cmd = cmd
+        self.mdp = mdp
+        self.gamma = float(gamma)
+        self.device = cmd.cmd.device
+        self.N = int(scene.cfg.num_envs)
+        self.eval_mode = bool(eval_mode)
+        self.max_episode_steps = int(max_episode_steps) if not eval_mode else 10**9
+        self.reset_noise = bool(reset_noise and not eval_mode)
+        self.z_stand = float(z_stand)
+        self.render_physics = False
+        dev = self.device
+
+        if list(robot.joint_names) != list(spec.joint_names):
+            raise RuntimeError(
+                f"Joint order mismatch between sim and spec:\nsim : {list(robot.joint_names)}\nspec: {spec.joint_names}"
+            )
+
+        self.default_q = _t(robot.data.default_joint_pos)[0].clone()
+        self.leg_ids = list(spec.leg_idx)
+        self.wheel_ids = list(spec.wheel_idx)
+        self.leg_t = torch.tensor(self.leg_ids, dtype=torch.long, device=dev)
+        self.wheel_t = torch.tensor(self.wheel_ids, dtype=torch.long, device=dev)
+        self.q_idx_t = torch.tensor(spec.q_idx, dtype=torch.long, device=dev)
+        self.qd_idx_t = torch.tensor(spec.qd_idx, dtype=torch.long, device=dev)
+        self.default_leg = self.default_q[self.leg_t]
+        self.leg_scales = torch.tensor(spec.leg_action_scales, dtype=torch.float32, device=dev)
+        self.nl = len(self.leg_ids)
+
+        # Context xi = [friction(1), com_offset(3)]
+        self.xi = torch.zeros(self.N, XI_DIM, device=dev)
+        self.xi[:, 0] = float(friction)
+        self._com_ok = False
+        self._setup_com((0.0, 0.0, 0.0) if eval_mode else com_random)
+
+        # Episode & adaptive sampling bookkeeping
+        self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.a_prev = torch.zeros(self.N, spec.na, device=dev)
+        self.a_back_prev = torch.zeros(self.N, 3, device=dev)
+        self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.ep_disc_ret = torch.zeros(self.N, device=dev)
+        self.ep_ret = torch.zeros(self.N, device=dev)
+        self.G_max = MAX_STEP_REWARD / (1.0 - self.gamma)
+        self.bin_G = torch.zeros(cmd.num_bins, device=dev)
+        self.bin_w_avg = torch.full((cmd.num_bins,), 1.0 / max(cmd.num_bins, 1), device=dev)
+        self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
+        self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
+
+        self.reset(torch.arange(self.N, device=dev))
+        if verbose:
+            print(
+                f"[env] Go2WSim N={self.N} z_stand={self.z_stand:.4f} m "
+                f"na={spec.na} nq={spec.nq} nd={spec.nd} com_rand={'on' if self._com_ok else 'off'}",
+                flush=True,
+            )
+
+    def _setup_com(self, rng: tuple[float, float, float]) -> None:
+        if max(rng) <= 0.0:
+            return
+        dev = self.device
+        try:
+            base_ids, _ = self.robot.find_bodies("base")
+            if not base_ids:
+                return
+            base_id = int(base_ids[0])
+            gain = torch.stack(
+                (
+                    torch.empty(self.N, device=dev).uniform_(-rng[0], rng[0]),
+                    torch.empty(self.N, device=dev).uniform_(-rng[1], rng[1]),
+                    torch.empty(self.N, device=dev).uniform_(-rng[2], rng[2]),
+                ),
+                dim=-1,
+            )
+            coms = self.robot.root_physx_view.get_coms().clone()
+            # PhysX view returns CPU tensor in some Isaac Lab versions
+            coms[:, base_id, :3] += gain.to(coms.device)
+            all_ids = torch.arange(self.N, dtype=torch.int32, device=coms.device)
+            self.robot.root_physx_view.set_coms(coms, all_ids)
+            self.xi[:, 1:4] = gain
+            self._com_ok = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[env] CoM randomization unavailable ({e}); xi com set to 0", flush=True)
+
+    def _root_pose(self, d):
+        for name in ("root_link_pose_w", "root_pose_w"):
+            v = getattr(d, name, None)
+            if v is not None:
+                return _t(v)
+        raise AttributeError("Cannot find root_link_pose_w / root_pose_w in ArticulationData")
+
+    def _root_vel(self, d):
+        for name in ("root_link_vel_w", "root_vel_w"):
+            v = getattr(d, name, None)
+            if v is not None:
+                return _t(v)
+        return torch.cat((_t(d.root_lin_vel_w), _t(d.root_ang_vel_w)), dim=-1)
+
+    def state(self):
+        d = self.robot.data
+        pose = self._root_pose(d)
+        vel = self._root_vel(d)
+        p = pose[:, :3] - self.scene.env_origins
+        R = quat_to_mat(pose[:, 3:7])
+        jp, jv = _t(d.joint_pos), _t(d.joint_vel)
+        return (p, R, vel[:, :3], vel[:, 3:6], jp[:, self.q_idx_t], jv[:, self.qd_idx_t])
+
+    def sample_frames(self, n: int):
+        m = self.cmd
+        soft = torch.softmax(-20.0 * self.bin_G.clamp(min=0.0, max=self.G_max) / self.G_max, dim=0)
+        self.bin_w_avg.mul_(0.999).add_(0.001 * soft)
+        probs = 0.5 / m.num_bins + 0.4 * soft + 0.1 * self.bin_w_avg / self.bin_w_avg.sum()
+        bins = torch.multinomial(probs, n, replacement=True)
+        start = m.bin_start[bins]
+        end = torch.minimum(start + 50, m.clip_end[m.bin_clip[bins]])
+        f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
+        return f, bins
+
+    def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None) -> None:
+        if len(env_ids) == 0:
+            return
+        n = len(env_ids)
+        dev = self.device
+        if frames is None:
+            frames, bins = self.sample_frames(n)
+        else:
+            bins = self.cmd.frame_bin[frames]
+
+        q = self.default_q.unsqueeze(0).repeat(n, 1).clone()
+        qd = torch.zeros(n, self.spec.nj, device=dev)
+        if self.reset_noise:
+            q[:, self.leg_t] += torch.empty(n, self.nl, device=dev).uniform_(-0.04, 0.04)
+            p = torch.stack(
+                (
+                    torch.empty(n, device=dev).uniform_(-0.05, 0.05),
+                    torch.empty(n, device=dev).uniform_(-0.05, 0.05),
+                    torch.empty(n, device=dev).uniform_(-0.01, 0.02),
+                ),
+                dim=-1,
+            )
+            rv = torch.stack(
+                (
+                    torch.empty(n, device=dev).uniform_(-0.04, 0.04),
+                    torch.empty(n, device=dev).uniform_(-0.04, 0.04),
+                    torch.empty(n, device=dev).uniform_(-3.1416, 3.1416),
+                ),
+                dim=-1,
+            )
+            R = so3_exp(rv)
+        else:
+            p = torch.zeros(n, 3, device=dev)
+            R = torch.eye(3, device=dev).expand(n, 3, 3)
+
+        p = torch.stack((p[:, 0], p[:, 1], self.z_stand + p[:, 2]), dim=-1)
+        if self.spec.q_lo is not None and self.spec.q_hi is not None:
+            q_lo = self.spec.q_lo.to(dev)
+            q_hi = self.spec.q_hi.to(dev)
+            q[:, self.leg_t] = torch.maximum(torch.minimum(q[:, self.leg_t], q_hi[self.leg_t]), q_lo[self.leg_t])
+
+        pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), dim=-1)
+        self.robot.reset(env_ids=env_ids)
+        self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
+        self.robot.write_root_link_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)
+        self.robot.write_joint_state_to_sim(q, qd, None, env_ids)
+        self.robot.set_joint_position_target(q[:, self.leg_t], joint_ids=self.leg_ids, env_ids=env_ids)
+        self.robot.set_joint_velocity_target(qd[:, self.wheel_t], joint_ids=self.wheel_ids, env_ids=env_ids)
+        # Note: Do NOT call scene.update(0.0) here! PhysX GPU tensors do not reflect
+        # write_root_*_to_sim until the next sim.step(), so scene.update(0.0) would
+        # overwrite robot.data.root_link_vel_w with stale pre-reset velocities.
+
+        self.f[env_ids] = frames
+        self.ep_step[env_ids] = 0
+        self.a_prev[env_ids] = 0.0
+        self.a_back_prev[env_ids] = 0.0
+        self.start_bin[env_ids] = bins
+        self.ep_disc_ret[env_ids] = 0.0
+        self.ep_ret[env_ids] = 0.0
+        self.done_eval[env_ids] = False
+        self.failed_eval[env_ids] = False
+
+    def apply_action(self, a: torch.Tensor) -> None:
+        clip = float(self.spec.action_clip)
+        a = torch.clamp(a, -clip, clip)
+        q_leg = self.default_leg + self.leg_scales * a[:, : self.nl]
+        v_wheel = torch.clamp(ACTION_SCALE_WHEEL * a[:, self.nl :], -self.spec.wheel_vel_limit, self.spec.wheel_vel_limit)
+        self.robot.set_joint_position_target(q_leg, joint_ids=self.leg_ids)
+        self.robot.set_joint_velocity_target(v_wheel, joint_ids=self.wheel_ids)
+
+    def physics(self, a: torch.Tensor) -> None:
+        # DCMotorCfg (legs) is an explicit actuator in Isaac Lab: write_data_to_sim() and
+        # scene.update(SIM_DT) MUST run every physics substep (200 Hz) to compute accurate PD torque.
+        for _ in range(DECIMATION):
+            self.apply_action(a)
+            self.scene.write_data_to_sim()
+            self.sim.step(render=self.render_physics)
+            self.scene.update(SIM_DT)
+
+    def step(self, a: torch.Tensor) -> dict:
+        clip = float(self.spec.action_clip)
+        a = torch.clamp(a, -clip, clip)
+        S0 = self.state()
+        f = self.f.clone()
+        xi = self.xi.clone()
+        a_prev = self.a_prev.clone()
+        a_back_prev = self.a_back_prev.clone()
+        ep_step = self.ep_step.clone()
+
+        self.physics(a)
+
+        S1 = self.state()
+        clip_end = self.cmd.clip_end[self.cmd.clip_id[f]]
+        f1_raw = f + 1
+        f1 = torch.minimum(f1_raw, clip_end)
+        r, a_back_h, terms = self.mdp.reward(S0, S1, f1, a, a_prev, a_back_prev=a_back_prev, terms=True)
+        term = self.mdp.termination(S1)
+        timeout = (f1_raw >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        done = term | timeout
+
+        out = {
+            "s": self.mdp.flatten_state(S0),
+            "s1": self.mdp.flatten_state(S1),
+            "a": a.clone(),
+            "a_prev": a_prev,
+            "a_back": a_back_h.detach().clone(),
+            "xi": xi,
+            "f": f,
+            "r": r,
+            "term": term,
+            "done": done,
+            "ep_step": ep_step,
+            "terms": terms,
+        }
+
+        self.ep_disc_ret += (self.gamma ** ep_step.float()) * r
+        self.ep_ret += r
+        self.f = f1
+        self.ep_step = ep_step + 1
+        self.a_prev = a.clone()
+        self.a_back_prev = a_back_h.detach().clone()
+
+        if self.eval_mode:
+            self.failed_eval |= term & ~self.done_eval
+            self.done_eval |= done
+            return out
+
+        ids = done.nonzero(as_tuple=False).squeeze(-1)
+        if len(ids) > 0:
+            T = self.ep_step[ids].float()
+            boot = torch.where(
+                term[ids],
+                torch.zeros_like(T),
+                (self.gamma**T) * (self.ep_ret[ids] / T) / (1.0 - self.gamma),
+            )
+            G = self.ep_disc_ret[ids] + boot
+            b = self.start_bin[ids]
+            self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
+            out["ep_len"] = T
+            out["ep_ret_norm"] = self.ep_ret[ids] / (T * MAX_STEP_REWARD)
+            self.reset(ids)
+        return out
