@@ -10,17 +10,25 @@ __pycache__/
 *.o
 tools/isaac-vkclamp/conf/
 
-# Checkpoints (distributed via GitHub Releases rather than git history)
+# Checkpoints & ONNX weights (distributed via GitHub Releases rather than git history)
 *.pt
 *.pth
 *.onnx
 
-# Training runs: ignore everything under logs/ except Stage 1 v2 metadata & CSV log
+# Training runs: ignore everything under logs/ except selected milestone metadata & CSV logs
 logs/*
 !logs/stage1_flat_v2/
 logs/stage1_flat_v2/*
 !logs/stage1_flat_v2/args.json
 !logs/stage1_flat_v2/train_log.csv
+!logs/stage2_v21_scan/
+logs/stage2_v21_scan/*
+!logs/stage2_v21_scan/args.json
+!logs/stage2_v21_scan/train_log.csv
+!logs/stage2_v21_blind/
+logs/stage2_v21_blind/*
+!logs/stage2_v21_blind/args.json
+!logs/stage2_v21_blind/train_log.csv
 
 # Misc OS / editor files
 .DS_Store

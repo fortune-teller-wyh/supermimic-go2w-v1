@@ -86,7 +86,7 @@ def main() -> None:
     env.reset(torch.arange(args.num_envs, device=dev), frames=torch.zeros(args.num_envs, dtype=torch.long, device=dev))
 
     a_drive = torch.zeros(args.num_envs, spec.na, device=dev)
-    a_drive[:, spec.nl :] = 2.0  # +10.0 rad/s wheel velocity target
+    a_drive[:, spec.nl :] = 2.0  # +20.0 rad/s wheel velocity target (ACTION_SCALE_WHEEL=10.0)
     vx_hist, wz_hist, wheel_v_hist, az_hist, z_hist, cos_hist = [], [], [], [], [], []
     for step_i in range(75):
         out = env.step(a_drive)
@@ -101,7 +101,7 @@ def main() -> None:
     dx_total = float(env.state()[0][:, 0].mean())
     r_wheel_est = vx_hist[-1] / max(wheel_v_hist[-1], 1e-6)
     print(
-        f"[traction] 1.5s @ 10.0 rad/s: vx_final={vx_hist[-1]:.3f} m/s | "
+        f"[traction] 1.5s @ 20.0 rad/s: vx_final={vx_hist[-1]:.3f} m/s | "
         f"wheel_qd={wheel_v_hist[-1]:.2f} rad/s | dx={dx_total:.3f} m | "
         f"eff_wheel_radius={r_wheel_est:.3f} m | z_end={z_hist[-1]:.3f} m | "
         f"cos_end={cos_hist[-1]:.3f} | mean|az|(after 0.3s)={sum(az_hist[15:])/len(az_hist[15:]):.3f} m/s^2",

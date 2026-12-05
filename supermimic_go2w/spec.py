@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Unitree Go2-W robot specification, joint indexing, and actuator constants."""
+"""Unitree Go2-W robot specification, joint indexing, and official URDF actuator constants."""
 
 from __future__ import annotations
 
@@ -13,26 +13,67 @@ SIM_DT = 0.005
 DECIMATION = 4
 CONTROL_DT = SIM_DT * DECIMATION  # 0.02 s
 
-# Actuator parameters (matches robot_lab/assets/unitree.py UNITREE_GO2W_CFG)
-KP_LEG = 25.0
-KD_LEG = 0.5
-EFFORT_LIMIT_LEG = 23.5
-VEL_LIMIT_LEG = 30.0
+# Actuator parameters aligned with official unitree_ros go2w_description.urdf:
+#   hip:   stiff lateral PD (KP=50, KD=1.2) to counter ~5.4 Nm wheel-offset gravity sag & prevent splay;
+#          effort=23.7 Nm, vel=30.1 rad/s
+#   thigh: compliant suspension PD (KP=25, KD=0.5) for low vertical shock transmissibility;
+#          effort=23.7 Nm, vel=30.1 rad/s
+#   calf:  compliant suspension PD (KP=25, KD=0.5) with true official URDF knee effort ceiling
+#          (effort=35.55 Nm, vel=20.07 rad/s) so active suspension never saturates or transmits hard shocks
+#   wheels: effort=23.7 Nm, vel=30.1 rad/s (velocity controlled)
+KP_HIP = 50.0
+KD_HIP = 1.2
+EFFORT_LIMIT_HIP = 23.7
+VEL_LIMIT_HIP = 30.1
+
+KP_THIGH = 25.0
+KD_THIGH = 0.5
+EFFORT_LIMIT_THIGH = 23.7
+VEL_LIMIT_THIGH = 30.1
+
+KP_CALF = 25.0
+KD_CALF = 0.5
+EFFORT_LIMIT_CALF = 35.55
+VEL_LIMIT_CALF = 20.07
+
+# Legacy scalar aliases kept for backward compatibility
+KP_LEG = KP_THIGH
+KD_LEG = KD_THIGH
+EFFORT_LIMIT_LEG = EFFORT_LIMIT_THIGH
+VEL_LIMIT_LEG = VEL_LIMIT_THIGH
 
 KD_WHEEL = 0.5
-EFFORT_LIMIT_WHEEL = 23.5
-WHEEL_VEL_LIMIT = 30.0
+EFFORT_LIMIT_WHEEL = 23.7
+WHEEL_VEL_LIMIT = 30.1
 
-# Action scaling: balanced O(1) scale across legs and wheels
-ACTION_SCALE_HIP = 0.15
+# Action scaling (V2.1 Plan A): compact hip authority (+/-0.30 rad max) paired with KP_HIP=50
+# lets the policy cancel gravity sag effortlessly (~0.10 rad) without saturating or splaying sideways,
+# while preserving full thigh/calf stroke for undulating-terrain active suspension.
+ACTION_SCALE_HIP = 0.10
 ACTION_SCALE_LEG = 0.30
 ACTION_SCALE_WHEEL = 10.0
-ACTION_CLIP = 3.0  # +/-0.45 rad hip, +/-0.90 rad thigh/calf, +/-30 rad/s wheels
+ACTION_CLIP = 3.0  # +/-0.30 rad hip, +/-0.90 rad thigh/calf, +/-30.1 rad/s wheels
 
 # Back-center point offset in base link frame [m].
-# From go2w_description.urdf: base collision box is (0.3762, 0.0935, 0.114) centered at (0, 0, 0),
+# From official unitree_ros go2w_description.urdf: base box is (0.3762, 0.0935, 0.114),
 # so the center of the top back shell is at (0.0, 0.0, 0.06).
 DEFAULT_BACK_OFFSET = (0.0, 0.0, 0.06)
+
+# Official Go2-W kinematic geometry (from unitree_ros/robots/go2w_description/urdf/go2w_description.urdf)
+# Leg order for wheel forward kinematics: FL, FR, RL, RR
+LEG_PREFIXES = ("FL", "FR", "RL", "RR")
+HIP_OFFSETS_B = (
+    (0.1934, 0.0465, 0.0),   # FL
+    (0.1934, -0.0465, 0.0),  # FR
+    (-0.1934, 0.0465, 0.0),  # RL
+    (-0.1934, -0.0465, 0.0), # RR
+)
+THIGH_Y_OFFSET = 0.0955       # hip -> thigh lateral offset [m]
+WHEEL_Y_EXTRA = 0.0508        # thigh/calf -> wheel center extra lateral offset [m]
+THIGH_LENGTH = 0.2130         # thigh -> calf [m]
+CALF_LENGTH = 0.2264          # calf -> foot_joint axle [m]
+WHEEL_RADIUS = 0.0860         # effective wheel tire radius [m]
+WHEEL_HALF_WIDTH = 0.0260     # wheel half thickness [m]
 
 # Default canonical joint ordering (used for CPU unit tests when Isaac Sim is not running)
 CANONICAL_LEG_JOINTS = (
@@ -68,7 +109,14 @@ class RobotSpec:
     wheel_idx: list[int]        # indices into articulation joints (4)
     q_idx: list[int]            # indices kept in state.q (12 leg joints, NO wheels)
     qd_idx: list[int]           # indices kept in state.qd (12 leg + 4 wheel = 16)
-    leg_action_scales: list[float]  # per-leg action scale (0.125 hip, 0.25 thigh/calf)
+    leg_action_scales: list[float]  # per-leg action scale (0.10 hip, 0.30 thigh/calf)
+    hip_local_idx: list[int] = field(default_factory=list)       # indices into 12-dim q_leg (4)
+    thigh_local_idx: list[int] = field(default_factory=list)     # indices into 12-dim q_leg (4)
+    calf_local_idx: list[int] = field(default_factory=list)      # indices into 12-dim q_leg (4)
+    leg_triplets: list[tuple[int, int, int]] = field(default_factory=list)  # [(hip,thigh,calf)] for FL,FR,RL,RR
+    leg_kp: list[float] = field(default_factory=list)
+    leg_kd: list[float] = field(default_factory=list)
+    leg_effort_limit: list[float] = field(default_factory=list)
     q_lo: torch.Tensor | None = None
     q_hi: torch.Tensor | None = None
     back_offset: tuple[float, float, float] = DEFAULT_BACK_OFFSET
@@ -104,9 +152,12 @@ class RobotSpec:
         return self.nl + self.nw
 
     def describe(self) -> str:
+        hip_s = self.leg_action_scales[self.hip_local_idx[0]] if self.hip_local_idx else ACTION_SCALE_HIP
+        calf_e = self.leg_effort_limit[self.calf_local_idx[0]] if self.calf_local_idx else EFFORT_LIMIT_CALF
         return (
             f"Go2W RobotSpec: nj={self.nj} (legs={self.nl}, wheels={self.nw}) | "
             f"state q={self.nq} qd={self.nd} act={self.na} | "
+            f"hip_scale={hip_s:.2f} calf_effort={calf_e:.2f}Nm | "
             f"r_back={self.back_offset} | dt={self.control_dt:.3f}s"
         )
 
@@ -118,6 +169,13 @@ class RobotSpec:
             "q_idx": list(self.q_idx),
             "qd_idx": list(self.qd_idx),
             "leg_action_scales": list(self.leg_action_scales),
+            "hip_local_idx": list(self.hip_local_idx),
+            "thigh_local_idx": list(self.thigh_local_idx),
+            "calf_local_idx": list(self.calf_local_idx),
+            "leg_triplets": [list(t) for t in self.leg_triplets],
+            "leg_kp": list(self.leg_kp),
+            "leg_kd": list(self.leg_kd),
+            "leg_effort_limit": list(self.leg_effort_limit),
             "back_offset": list(self.back_offset),
             "sim_dt": float(self.sim_dt),
             "decimation": int(self.decimation),
@@ -136,6 +194,8 @@ def build_spec(
     q_lo: torch.Tensor | None = None,
     q_hi: torch.Tensor | None = None,
     back_offset: tuple[float, float, float] = DEFAULT_BACK_OFFSET,
+    hip_action_scale: float = ACTION_SCALE_HIP,
+    leg_action_scale: float = ACTION_SCALE_LEG,
 ) -> RobotSpec:
     """Build RobotSpec directly from the articulation's runtime `joint_names`."""
     names = [str(n) for n in joint_names]
@@ -147,7 +207,49 @@ def build_spec(
             f"legs={len(leg_idx)} ({[names[i] for i in leg_idx]}), "
             f"wheels={len(wheel_idx)} ({[names[i] for i in wheel_idx]})."
         )
-    leg_scales = [ACTION_SCALE_HIP if "_hip_" in names[i] else ACTION_SCALE_LEG for i in leg_idx]
+
+    leg_names = [names[i] for i in leg_idx]
+    leg_scales: list[float] = []
+    hip_local: list[int] = []
+    thigh_local: list[int] = []
+    calf_local: list[int] = []
+    leg_kp: list[float] = []
+    leg_kd: list[float] = []
+    leg_effort: list[float] = []
+
+    for loc, n in enumerate(leg_names):
+        if "_hip_" in n:
+            hip_local.append(loc)
+            leg_scales.append(float(hip_action_scale))
+            leg_kp.append(KP_HIP)
+            leg_kd.append(KD_HIP)
+            leg_effort.append(EFFORT_LIMIT_HIP)
+        elif "_thigh_" in n:
+            thigh_local.append(loc)
+            leg_scales.append(float(leg_action_scale))
+            leg_kp.append(KP_THIGH)
+            leg_kd.append(KD_THIGH)
+            leg_effort.append(EFFORT_LIMIT_THIGH)
+        elif "_calf_" in n:
+            calf_local.append(loc)
+            leg_scales.append(float(leg_action_scale))
+            leg_kp.append(KP_CALF)
+            leg_kd.append(KD_CALF)
+            leg_effort.append(EFFORT_LIMIT_CALF)
+        else:
+            leg_scales.append(float(leg_action_scale))
+            leg_kp.append(KP_THIGH)
+            leg_kd.append(KD_THIGH)
+            leg_effort.append(EFFORT_LIMIT_THIGH)
+
+    # Order-independent FL/FR/RL/RR -> (hip_loc, thigh_loc, calf_loc) lookup for wheel FK
+    name_to_loc = {n: loc for loc, n in enumerate(leg_names)}
+    triplets: list[tuple[int, int, int]] = []
+    for pfx in LEG_PREFIXES:
+        h_k, t_k, c_k = f"{pfx}_hip_joint", f"{pfx}_thigh_joint", f"{pfx}_calf_joint"
+        if h_k in name_to_loc and t_k in name_to_loc and c_k in name_to_loc:
+            triplets.append((name_to_loc[h_k], name_to_loc[t_k], name_to_loc[c_k]))
+
     # Keep state q = leg_idx order, state qd = leg_idx + wheel_idx order (matches action order!)
     q_idx = list(leg_idx)
     qd_idx = list(leg_idx) + list(wheel_idx)
@@ -158,6 +260,13 @@ def build_spec(
         q_idx=q_idx,
         qd_idx=qd_idx,
         leg_action_scales=leg_scales,
+        hip_local_idx=hip_local,
+        thigh_local_idx=thigh_local,
+        calf_local_idx=calf_local,
+        leg_triplets=triplets,
+        leg_kp=leg_kp,
+        leg_kd=leg_kd,
+        leg_effort_limit=leg_effort,
         q_lo=q_lo,
         q_hi=q_hi,
         back_offset=tuple(float(x) for x in back_offset),

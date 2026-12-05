@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Isaac Sim 5.1 / Isaac Lab 2.3 batched simulation environment for Unitree Go2-W."""
+"""Isaac Sim 5.1 / Isaac Lab 2.3 batched simulation environment for Unitree Go2-W (V2.1)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import copy
 import torch
 
 import isaaclab.sim as sim_utils
+from isaaclab.actuators import DCMotorCfg, ImplicitActuatorCfg
 from isaaclab.assets import AssetBaseCfg
 from isaaclab.scene import InteractiveScene, InteractiveSceneCfg
 from isaaclab.sim import SimulationContext
@@ -16,7 +17,27 @@ from robot_lab.assets.unitree import UNITREE_GO2W_CFG
 
 from .mdp import MAX_STEP_REWARD, XI_DIM
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
-from .spec import ACTION_SCALE_WHEEL, CONTROL_DT, DECIMATION, SIM_DT, RobotSpec
+from .spec import (
+    ACTION_SCALE_WHEEL,
+    DECIMATION,
+    EFFORT_LIMIT_CALF,
+    EFFORT_LIMIT_HIP,
+    EFFORT_LIMIT_THIGH,
+    EFFORT_LIMIT_WHEEL,
+    KD_CALF,
+    KD_HIP,
+    KD_THIGH,
+    KD_WHEEL,
+    KP_CALF,
+    KP_HIP,
+    KP_THIGH,
+    SIM_DT,
+    VEL_LIMIT_CALF,
+    VEL_LIMIT_HIP,
+    VEL_LIMIT_THIGH,
+    WHEEL_VEL_LIMIT,
+    RobotSpec,
+)
 
 
 def _t(v):
@@ -44,28 +65,87 @@ def make_sim_cfg(device: str, friction: float = 1.0) -> sim_utils.SimulationCfg:
 
 
 def make_go2w_robot_cfg():
+    """Unitree Go2-W config using official URDF kinematics/limits + aligned per-joint actuators.
+
+    Verified byte-identical in kinematics, inertia, collision geometry, and joint limits to
+    https://github.com/unitreerobotics/unitree_ros/tree/master/robots/go2w_description.
+    V2.1 splits hip/thigh/calf actuators: hip uses stiffer lateral PD (KP=50, KD=1.2) to counter
+    wheel-offset gravity sag and prevent splay, thigh/calf keep compliant suspension PD (KP=25, KD=0.5),
+    and calf gets its true official 35.55 Nm effort / 20.07 rad/s velocity limits (vs robot_lab's 23.5 Nm).
+    """
     cfg = copy.deepcopy(UNITREE_GO2W_CFG)
-    # Contact sensors are not needed in Stage-1 flat SuperMimic (saves PhysX overhead)
     cfg.spawn.activate_contact_sensors = False
     cfg.prim_path = "{ENV_REGEX_NS}/Robot"
+    cfg.actuators = {
+        "hip": DCMotorCfg(
+            joint_names_expr=[".*_hip_joint"],
+            effort_limit=EFFORT_LIMIT_HIP,
+            saturation_effort=EFFORT_LIMIT_HIP,
+            velocity_limit=VEL_LIMIT_HIP,
+            stiffness=KP_HIP,
+            damping=KD_HIP,
+            friction=0.0,
+        ),
+        "thigh": DCMotorCfg(
+            joint_names_expr=[".*_thigh_joint"],
+            effort_limit=EFFORT_LIMIT_THIGH,
+            saturation_effort=EFFORT_LIMIT_THIGH,
+            velocity_limit=VEL_LIMIT_THIGH,
+            stiffness=KP_THIGH,
+            damping=KD_THIGH,
+            friction=0.0,
+        ),
+        "calf": DCMotorCfg(
+            joint_names_expr=[".*_calf_joint"],
+            effort_limit=EFFORT_LIMIT_CALF,
+            saturation_effort=EFFORT_LIMIT_CALF,
+            velocity_limit=VEL_LIMIT_CALF,
+            stiffness=KP_CALF,
+            damping=KD_CALF,
+            friction=0.0,
+        ),
+        "wheels": ImplicitActuatorCfg(
+            joint_names_expr=[".*_foot_joint"],
+            effort_limit_sim=EFFORT_LIMIT_WHEEL,
+            velocity_limit_sim=WHEEL_VEL_LIMIT,
+            stiffness=0.0,
+            damping=KD_WHEEL,
+            friction=0.0,
+        ),
+    }
     return cfg
 
 
-def make_scene_cfg(num_envs: int, robot_cfg, env_spacing: float = 2.5, friction: float = 1.0):
-    @configclass
-    class _Go2WSceneCfg(InteractiveSceneCfg):
-        ground = AssetBaseCfg(
-            prim_path="/World/ground",
-            spawn=sim_utils.GroundPlaneCfg(
-                size=(400.0, 400.0),
-                physics_material=make_material(friction, combine_mode="max"),
-            ),
-        )
-        light = AssetBaseCfg(
-            prim_path="/World/light",
-            spawn=sim_utils.DomeLightCfg(intensity=2500.0, color=(0.92, 0.92, 0.95)),
-        )
-        robot = robot_cfg
+def make_scene_cfg(
+    num_envs: int,
+    robot_cfg,
+    env_spacing: float = 2.5,
+    friction: float = 1.0,
+    use_ground_plane: bool = True,
+):
+    if use_ground_plane:
+        @configclass
+        class _Go2WSceneCfg(InteractiveSceneCfg):
+            ground = AssetBaseCfg(
+                prim_path="/World/ground",
+                spawn=sim_utils.GroundPlaneCfg(
+                    size=(400.0, 400.0),
+                    physics_material=make_material(friction, combine_mode="max"),
+                ),
+            )
+            light = AssetBaseCfg(
+                prim_path="/World/light",
+                spawn=sim_utils.DomeLightCfg(intensity=2500.0, color=(0.92, 0.92, 0.95)),
+            )
+            robot = robot_cfg
+    else:
+        @configclass
+        class _Go2WSceneCfg(InteractiveSceneCfg):
+            light = AssetBaseCfg(
+                prim_path="/World/light",
+                spawn=sim_utils.DomeLightCfg(intensity=2500.0, color=(0.92, 0.92, 0.95)),
+            )
+            robot = robot_cfg
 
     kwargs = dict(num_envs=num_envs, env_spacing=env_spacing, replicate_physics=True)
     try:
@@ -74,10 +154,27 @@ def make_scene_cfg(num_envs: int, robot_cfg, env_spacing: float = 2.5, friction:
         return _Go2WSceneCfg(**kwargs)
 
 
-def make_world(sim_cfg, num_envs: int, env_spacing: float = 2.5, friction: float = 1.0):
+def make_world(sim_cfg, num_envs: int, env_spacing: float = 2.5, friction: float = 1.0, terrain=None):
     robot_cfg = make_go2w_robot_cfg()
     sim = SimulationContext(sim_cfg)
-    scene = InteractiveScene(make_scene_cfg(num_envs, robot_cfg, env_spacing=env_spacing, friction=friction))
+    if terrain is not None:
+        from isaaclab.terrains.utils import create_prim_from_mesh
+
+        mesh = terrain.to_trimesh()
+        create_prim_from_mesh(
+            "/World/ground",
+            mesh,
+            physics_material=make_material(friction, combine_mode="max"),
+        )
+    scene = InteractiveScene(
+        make_scene_cfg(
+            num_envs,
+            robot_cfg,
+            env_spacing=env_spacing,
+            friction=friction,
+            use_ground_plane=(terrain is None),
+        )
+    )
     sim.reset()
     return sim, scene, scene["robot"]
 
@@ -158,6 +255,7 @@ class Go2WSim:
         z_stand: float = 0.40,
         friction: float = 1.0,
         com_random: tuple[float, float, float] = (0.02, 0.02, 0.02),
+        terrain=None,
         verbose: bool = True,
     ):
         self.sim = sim
@@ -166,6 +264,7 @@ class Go2WSim:
         self.spec = spec
         self.cmd = cmd
         self.mdp = mdp
+        self.terrain = terrain
         self.gamma = float(gamma)
         self.device = cmd.cmd.device
         self.N = int(scene.cfg.num_envs)
@@ -206,7 +305,8 @@ class Go2WSim:
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
-        self.G_max = MAX_STEP_REWARD / (1.0 - self.gamma)
+        self.max_step_reward = float(getattr(mdp, "max_step_reward", MAX_STEP_REWARD))
+        self.G_max = self.max_step_reward / (1.0 - self.gamma)
         self.bin_G = torch.zeros(cmd.num_bins, device=dev)
         self.bin_w_avg = torch.full((cmd.num_bins,), 1.0 / max(cmd.num_bins, 1), device=dev)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
@@ -214,8 +314,9 @@ class Go2WSim:
 
         self.reset(torch.arange(self.N, device=dev))
         if verbose:
+            t_str = self.terrain.name if self.terrain is not None else "flat"
             print(
-                f"[env] Go2WSim N={self.N} z_stand={self.z_stand:.4f} m "
+                f"[env] Go2WSim N={self.N} z_stand={self.z_stand:.4f} m terrain={t_str} "
                 f"na={spec.na} nq={spec.nq} nd={spec.nd} com_rand={'on' if self._com_ok else 'off'}",
                 flush=True,
             )
@@ -265,7 +366,7 @@ class Go2WSim:
         d = self.robot.data
         pose = self._root_pose(d)
         vel = self._root_vel(d)
-        p = pose[:, :3] - self.scene.env_origins
+        p = pose[:, :3] if self.terrain is not None else (pose[:, :3] - self.scene.env_origins)
         R = quat_to_mat(pose[:, 3:7])
         jp, jv = _t(d.joint_pos), _t(d.joint_vel)
         return (p, R, vel[:, :3], vel[:, 3:6], jp[:, self.q_idx_t], jv[:, self.qd_idx_t])
@@ -281,7 +382,12 @@ class Go2WSim:
         f = start + (torch.rand(n, device=self.device) * (end - start).float()).long()
         return f, bins
 
-    def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None) -> None:
+    def reset(
+        self,
+        env_ids: torch.Tensor,
+        frames: torch.Tensor | None = None,
+        reset_xy: torch.Tensor | None = None,
+    ) -> None:
         if len(env_ids) == 0:
             return
         n = len(env_ids)
@@ -295,10 +401,17 @@ class Go2WSim:
         qd = torch.zeros(n, self.spec.nj, device=dev)
         if self.reset_noise:
             q[:, self.leg_t] += torch.empty(n, self.nl, device=dev).uniform_(-0.04, 0.04)
+            # Keep hip reset noise tiny so resets stay upright & non-splayed
+            if self.spec.hip_local_idx:
+                hip_art_ids = self.leg_t[torch.tensor(self.spec.hip_local_idx, dtype=torch.long, device=dev)]
+                q[:, hip_art_ids] = self.default_q[hip_art_ids] + torch.empty(
+                    n, len(self.spec.hip_local_idx), device=dev
+                ).uniform_(-0.015, 0.015)
+            xy_rng = 0.6 if self.terrain is not None else 0.05
             p = torch.stack(
                 (
-                    torch.empty(n, device=dev).uniform_(-0.05, 0.05),
-                    torch.empty(n, device=dev).uniform_(-0.05, 0.05),
+                    torch.empty(n, device=dev).uniform_(-xy_rng, xy_rng),
+                    torch.empty(n, device=dev).uniform_(-xy_rng, xy_rng),
                     torch.empty(n, device=dev).uniform_(-0.01, 0.02),
                 ),
                 dim=-1,
@@ -316,13 +429,30 @@ class Go2WSim:
             p = torch.zeros(n, 3, device=dev)
             R = torch.eye(3, device=dev).expand(n, 3, 3)
 
-        p = torch.stack((p[:, 0], p[:, 1], self.z_stand + p[:, 2]), dim=-1)
         if self.spec.q_lo is not None and self.spec.q_hi is not None:
             q_lo = self.spec.q_lo.to(dev)
             q_hi = self.spec.q_hi.to(dev)
             q[:, self.leg_t] = torch.maximum(torch.minimum(q[:, self.leg_t], q_hi[self.leg_t]), q_lo[self.leg_t])
 
-        pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), dim=-1)
+        if self.terrain is not None:
+            if reset_xy is not None:
+                xy = reset_xy.to(device=dev, dtype=torch.float32)
+            else:
+                xy = self.scene.env_origins[env_ids, :2] + p[:, :2]
+                xy = torch.stack(
+                    (
+                        xy[:, 0].clamp(self.terrain.x_min + 3.0, self.terrain.x_max - 3.0),
+                        xy[:, 1].clamp(self.terrain.y_min + 3.0, self.terrain.y_max - 3.0),
+                    ),
+                    dim=-1,
+                )
+            h_under = self.terrain.max_footprint_height(xy)
+            pos_w = torch.stack((xy[:, 0], xy[:, 1], h_under + self.z_stand + p[:, 2]), dim=-1)
+            pose = torch.cat((pos_w, mat_to_quat(R)), dim=-1)
+        else:
+            p = torch.stack((p[:, 0], p[:, 1], self.z_stand + p[:, 2]), dim=-1)
+            pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), dim=-1)
+
         self.robot.reset(env_ids=env_ids)
         self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
         self.robot.write_root_link_velocity_to_sim(torch.zeros(n, 6, device=dev), env_ids=env_ids)
@@ -379,6 +509,8 @@ class Go2WSim:
         r, a_back_h, terms = self.mdp.reward(S0, S1, f1, a, a_prev, a_back_prev=a_back_prev, terms=True)
         term = self.mdp.termination(S1)
         timeout = (f1_raw >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
+        if self.terrain is not None and not self.eval_mode:
+            timeout = timeout | (~self.terrain.in_bounds(S1[0][:, :2], margin=2.0))
         done = term | timeout
 
         out = {
@@ -420,6 +552,6 @@ class Go2WSim:
             b = self.start_bin[ids]
             self.bin_G.index_put_((b,), 0.8 * self.bin_G[b] + 0.2 * G)
             out["ep_len"] = T
-            out["ep_ret_norm"] = self.ep_ret[ids] / (T * MAX_STEP_REWARD)
+            out["ep_ret_norm"] = self.ep_ret[ids] / (T * self.max_step_reward)
             self.reset(ids)
         return out

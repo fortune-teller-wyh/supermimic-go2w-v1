@@ -67,7 +67,7 @@ def run_mlp(net: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 
 class WorldModel(nn.Module):
-    """Deterministic dynamics model s_{t+1} = f(s_t, a_t, xi) predicting local deltas."""
+    """Deterministic dynamics model s_{t+1} = f(s_t, a_t, xi [, relief]) predicting local deltas."""
 
     def __init__(
         self,
@@ -91,10 +91,17 @@ class WorldModel(nn.Module):
         self.in_norm = RunningNorm(self.in_dim)
         self.out_norm = RunningNorm(out_dim, eps=1e-4)
 
-    def inputs(self, S, a: torch.Tensor, xi_n: torch.Tensor, relief: torch.Tensor | None = None) -> torch.Tensor:
+    def inputs(
+        self,
+        S,
+        a: torch.Tensor,
+        xi_n: torch.Tensor,
+        relief: torch.Tensor | None = None,
+        h_ground: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         from .mdp import invariant_features
 
-        parts = [invariant_features(S), a, xi_n]
+        parts = [invariant_features(S, h_ground=h_ground), a, xi_n]
         if relief is not None and self.terrain_dim > 0:
             parts.append(relief)
         return torch.cat(parts, dim=-1)
@@ -118,9 +125,16 @@ class WorldModel(nn.Module):
             dim=-1,
         )
 
-    def step(self, S, a: torch.Tensor, xi_n: torch.Tensor, relief: torch.Tensor | None = None):
+    def step(
+        self,
+        S,
+        a: torch.Tensor,
+        xi_n: torch.Tensor,
+        relief: torch.Tensor | None = None,
+        h_ground: torch.Tensor | None = None,
+    ):
         p, R, v, w, q, qd = S
-        y = run_mlp(self.net, self.in_norm(self.inputs(S, a, xi_n, relief)))
+        y = run_mlp(self.net, self.in_norm(self.inputs(S, a, xi_n, relief=relief, h_ground=h_ground)))
         d = y * self.out_norm.std() + self.out_norm.mean
         H = yaw_mat(R)
         dp, dth, dv, dw, dq, dqd = d.split((3, 3, 3, 3, q.shape[-1], qd.shape[-1]), dim=-1)
@@ -151,7 +165,7 @@ class WorldModel(nn.Module):
 
 
 class Policy(nn.Module):
-    """Deterministic goal-encoder + observation-history decoder policy."""
+    """Deterministic goal-encoder + observation-history decoder policy (with optional height scan)."""
 
     def __init__(
         self,
@@ -162,6 +176,7 @@ class Policy(nn.Module):
         z_dim: int = 32,
         enc_hidden: Sequence[int] = (512, 256),
         dec_hidden: Sequence[int] = (1024, 512, 256),
+        scan_dim: int = 0,
     ):
         super().__init__()
         self.obs_dim = obs_dim
@@ -169,22 +184,34 @@ class Policy(nn.Module):
         self.goal_dim = goal_dim
         self.hist = hist
         self.z_dim = z_dim
+        self.scan_dim = int(scan_dim)
         self.enc = mlp(goal_dim, enc_hidden, z_dim)
-        self.dec = mlp(z_dim + obs_dim * hist, dec_hidden, act_dim)
+        self.dec = mlp(z_dim + obs_dim * hist + self.scan_dim, dec_hidden, act_dim)
         with torch.no_grad():
             self.dec[-1].weight.mul_(0.01)
             self.dec[-1].bias.zero_()
         self.obs_norm = RunningNorm(obs_dim)
         self.goal_norm = RunningNorm(goal_dim)
+        self.scan_norm = RunningNorm(self.scan_dim) if self.scan_dim > 0 else None
 
-    def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        obs_hist: torch.Tensor,
+        goal: torch.Tensor,
+        scan: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         z = torch.tanh(run_mlp(self.enc, self.goal_norm(goal)))
         o = self.obs_norm(obs_hist).flatten(-2)
+        if self.scan_dim > 0:
+            if scan is None:
+                scan = torch.zeros(*o.shape[:-1], self.scan_dim, device=o.device, dtype=o.dtype)
+            s = self.scan_norm(scan)
+            return run_mlp(self.dec, torch.cat((z, o, s), dim=-1))
         return run_mlp(self.dec, torch.cat((z, o), dim=-1))
 
 
 class Critic(nn.Module):
-    """Value network over privileged world-model state + command error + back accel + sim context."""
+    """Value network over privileged world-model state + command error + back accel + sim context [+ relief]."""
 
     def __init__(self, in_dim: int, hidden: Sequence[int] = (512, 256, 128)):
         super().__init__()
@@ -193,3 +220,56 @@ class Critic(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return run_mlp(self.net, self.norm(x)).squeeze(-1)
+
+
+def _expand_linear_state_dict(
+    old_sd: dict[str, torch.Tensor],
+    new_sd: dict[str, torch.Tensor],
+    weight_key: str,
+    norm_prefix: str | None = None,
+) -> dict[str, torch.Tensor]:
+    """Copy a Stage-1 state dict into a Stage-2 module whose first Linear (+ optional RunningNorm) grew in width.
+
+    New input columns are zero-initialized so Stage-2 starts with exact Stage-1 flat-ground behavior.
+    """
+    out = {}
+    for k, v_new in new_sd.items():
+        if k not in old_sd:
+            out[k] = v_new.clone()
+            continue
+        v_old = old_sd[k]
+        if v_old.shape == v_new.shape:
+            out[k] = v_old.clone()
+        elif k == weight_key and v_old.ndim == 2 and v_old.shape[0] == v_new.shape[0] and v_new.shape[1] > v_old.shape[1]:
+            w = torch.zeros_like(v_new)
+            w[:, : v_old.shape[1]] = v_old
+            out[k] = w
+        elif (
+            norm_prefix is not None
+            and k in (f"{norm_prefix}.mean", f"{norm_prefix}.var")
+            and v_old.ndim == 1
+            and v_new.shape[0] > v_old.shape[0]
+        ):
+            buf = torch.ones_like(v_new) if k.endswith(".var") else torch.zeros_like(v_new)
+            buf[: v_old.shape[0]] = v_old
+            out[k] = buf
+        else:
+            raise ValueError(f"Incompatible shape for key '{k}': ckpt={tuple(v_old.shape)} vs model={tuple(v_new.shape)}")
+    return out
+
+
+def load_warmstart(ck: dict, wm: WorldModel, pi: Policy, critic: Critic) -> dict[str, str]:
+    """Warm-start Stage-2 (wm, pi, critic) from a Stage-1 checkpoint via zero-weight input expansion."""
+    info = {}
+    wm_sd = _expand_linear_state_dict(ck["wm"], wm.state_dict(), weight_key="net.0.weight", norm_prefix="in_norm")
+    wm.load_state_dict(wm_sd)
+    info["wm"] = f"{ck['wm']['net.0.weight'].shape[1]}->{wm.net[0].weight.shape[1]}"
+
+    pi_sd = _expand_linear_state_dict(ck["pi"], pi.state_dict(), weight_key="dec.0.weight", norm_prefix=None)
+    pi.load_state_dict(pi_sd)
+    info["pi"] = f"{ck['pi']['dec.0.weight'].shape[1]}->{pi.dec[0].weight.shape[1]}"
+
+    cr_sd = _expand_linear_state_dict(ck["critic"], critic.state_dict(), weight_key="net.0.weight", norm_prefix="norm")
+    critic.load_state_dict(cr_sd)
+    info["critic"] = f"{ck['critic']['net.0.weight'].shape[1]}->{critic.net[0].weight.shape[1]}"
+    return info

@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""SuperMimic training loop for Unitree Go2-W smooth back-center acceleration control.
+"""SuperMimic training loop for Unitree Go2-W smooth back-center acceleration & active suspension (V2.1).
 
 Combines:
-  - Differentiable wheeled-legged WorldModel + BPTT (supermimic_wheelbipe on Isaac Lab 2.3)
+  - Differentiable wheeled-legged WorldModel + BPTT (Isaac Lab 2.3 + official Go2-W URDF actuators)
   - Analytic back-center acceleration + jerk reward with smooth reference acceleration
+  - V2.1 anti-splay hip constraint, terrain-adaptive leg posture, standstill braking, soft joint limits,
+    and differentiable terrain-gated wheel-lift suppression (inspired by go2w-supermimic)
   - OU correlated exploration, prioritized high-accel/fall window archive, actor LR ramp,
-    and collapse-guard rollback (go2-supermimic)
+    and collapse-guard rollback
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ if REPO not in sys.path:
 
 from isaaclab.app import AppLauncher  # noqa: E402
 
-parser = argparse.ArgumentParser(description="SuperMimic training for Unitree Go2-W (smooth CoM/back accel)")
+parser = argparse.ArgumentParser(description="SuperMimic training for Unitree Go2-W (V2.1)")
 parser.add_argument("--num_envs", type=int, default=512)
 parser.add_argument("--iterations", type=int, default=4000)
 parser.add_argument("--buffer_steps", type=int, default=1000)
@@ -61,16 +63,33 @@ parser.add_argument("--max_episode_steps", type=int, default=500)
 parser.add_argument("--env_spacing", type=float, default=2.5)
 parser.add_argument("--friction", type=float, default=1.0)
 parser.add_argument("--com_random", type=float, nargs=3, default=(0.02, 0.02, 0.02))
-parser.add_argument("--z_stand", type=float, default=0.40, help="Target nominal standing height [m] (matches robot_lab)")
+parser.add_argument("--z_stand", type=float, default=0.40, help="Target nominal standing height [m]")
 parser.add_argument("--z_reset", type=float, default=0.42, help="Spawn/reset root height [m] (wheels touch ground)")
 parser.add_argument("--settle_steps", type=int, default=0, help="Optional passive settle diagnostic steps (0=use z_stand)")
 parser.add_argument("--lin_vel_x", type=float, nargs=2, default=(-1.5, 1.5))
 parser.add_argument("--ang_vel_z", type=float, nargs=2, default=(-1.5, 1.5))
 parser.add_argument("--num_clips", type=int, default=128)
 parser.add_argument("--clip_frames", type=int, default=1500)
-parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "stage1_flat"))
+parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "stage2_v21"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
+parser.add_argument("--init_from", type=str, default=None, help="Warm-start from an earlier stage checkpoint (zero-pads new terrain/scan inputs)")
+parser.add_argument("--terrain", type=str, default="flat", choices=["flat", "mixed", "eval_stage2"])
+parser.add_argument("--terrain_scale", type=float, default=1.0, help="Vertical amplitude multiplier for terrain heightfield")
+parser.add_argument("--terrain_sigma_smooth", type=float, default=0.80, help="Gaussian low-pass sigma [m] for active-suspension height target")
+parser.add_argument("--policy_scan", type=int, default=0, choices=[0, 1], help="0=blind proprioceptive policy, 1=height-scan policy")
+parser.add_argument("--hip_action_scale", type=float, default=0.10, help="Hip abduction action scale [rad] (V2.1 Plan A anti-splay)")
+parser.add_argument("--w_track_ang", type=float, default=2.0)
+parser.add_argument("--w_track_ang_sq", type=float, default=-1.20)
+parser.add_argument("--w_leg_pos", type=float, default=-0.08)
+parser.add_argument("--w_hip_pos", type=float, default=-8.00)
+parser.add_argument("--w_hip_vel", type=float, default=-0.06)
+parser.add_argument("--w_back_acc_z", type=float, default=-0.55)
+parser.add_argument("--w_orient_sq", type=float, default=-3.5)
+parser.add_argument("--w_dof_limits", type=float, default=-1.50)
+parser.add_argument("--w_standstill", type=float, default=-1.50)
+parser.add_argument("--w_wheel_lift", type=float, default=-0.25)
+parser.add_argument("--w_rolling_leg_motion", type=float, default=-0.005)
 parser.add_argument("--amp", type=str, default="bf16", choices=["none", "bf16"])
 parser.add_argument("--compile", type=int, default=0, help="torch.compile hot functions (0=eager, 1=compile)")
 AppLauncher.add_app_launcher_args(parser)
@@ -87,9 +106,10 @@ from supermimic_go2w import exit_fast  # noqa: E402
 from supermimic_go2w.buffer import ARCHIVE_KEYS, RareWindowArchive, ReplayBuffer  # noqa: E402
 from supermimic_go2w.command import CMD_DIM, CommandLib  # noqa: E402
 from supermimic_go2w.env import Go2WSim, make_sim_cfg, make_world, measure_stand_height  # noqa: E402
-from supermimic_go2w.mdp import MAX_STEP_REWARD, MDP, RewardCfg, normalize_xi  # noqa: E402
-from supermimic_go2w.networks import Critic, Policy, WorldModel  # noqa: E402
+from supermimic_go2w.mdp import MDP, RewardCfg, normalize_xi  # noqa: E402
+from supermimic_go2w.networks import Critic, Policy, WorldModel, load_warmstart  # noqa: E402
 from supermimic_go2w.spec import CONTROL_DT, build_spec  # noqa: E402
+from supermimic_go2w.terrain import build_terrain  # noqa: E402
 
 
 def _t(v):
@@ -107,12 +127,31 @@ def main() -> None:
     with open(os.path.join(args.log_dir, "args.json"), "w") as f_args:
         json.dump(vars(args), f_args, indent=2, default=str)
 
-    # 1. Simulation + RobotSpec
+    # 1. Terrain + Simulation + RobotSpec
+    terrain = build_terrain(
+        args.terrain,
+        device=dev,
+        scale=args.terrain_scale,
+        seed=args.seed,
+        sigma_smooth=args.terrain_sigma_smooth,
+    )
+    terrain_dim = terrain.terrain_dim if terrain is not None else 0
+    scan_dim = terrain_dim if (args.policy_scan and terrain is not None) else 0
+    if terrain is not None:
+        print(f"[train] {terrain.describe()} | policy_scan={args.policy_scan} (scan_dim={scan_dim})", flush=True)
+
     sim_cfg = make_sim_cfg(dev, friction=args.friction)
-    sim, scene, robot = make_world(sim_cfg, args.num_envs, env_spacing=args.env_spacing, friction=args.friction)
+    sim, scene, robot = make_world(
+        sim_cfg, args.num_envs, env_spacing=args.env_spacing, friction=args.friction, terrain=terrain
+    )
     lim = _t(robot.data.joint_pos_limits)
     qd_lim = _t(robot.data.joint_vel_limits)
-    spec = build_spec(robot.joint_names, q_lo=lim[0, :, 0].clone(), q_hi=lim[0, :, 1].clone())
+    spec = build_spec(
+        robot.joint_names,
+        q_lo=lim[0, :, 0].clone(),
+        q_hi=lim[0, :, 1].clone(),
+        hip_action_scale=args.hip_action_scale,
+    )
     print(f"[train] {spec.describe()}", flush=True)
 
     default_q = _t(robot.data.default_joint_pos)[0].clone()
@@ -123,7 +162,10 @@ def main() -> None:
 
     h_range = (max(0.32, z_stand - 0.02), z_stand + 0.02)
     term_height = max(0.18, z_stand - 0.22)
-    print(f"[train] z_reset={z_reset:.3f} m | z_stand={z_stand:.3f} m | height_cmd={h_range} | term_height={term_height:.3f} m", flush=True)
+    print(
+        f"[train] z_reset={z_reset:.3f} m | z_stand={z_stand:.3f} m | height_cmd={h_range} | term_height={term_height:.3f} m",
+        flush=True,
+    )
 
     # 2. CommandLib + Analytic MDP + Go2WSim
     cmd = CommandLib.random(
@@ -135,8 +177,21 @@ def main() -> None:
         height=h_range,
         seed=args.seed,
     )
-    reward_cfg = RewardCfg(term_height=term_height)
-    mdp = MDP(spec, cmd, default_q=default_q, cfg=reward_cfg, qd_limit=qd_lim[0] * 1.5)
+    reward_cfg = RewardCfg(
+        term_height=term_height,
+        w_track_ang=args.w_track_ang,
+        w_track_ang_sq=args.w_track_ang_sq,
+        w_leg_pos=args.w_leg_pos,
+        w_hip_pos=args.w_hip_pos,
+        w_hip_vel=args.w_hip_vel,
+        w_back_acc_z=args.w_back_acc_z,
+        w_orient_sq=args.w_orient_sq,
+        w_dof_limits=args.w_dof_limits,
+        w_standstill=args.w_standstill,
+        w_wheel_lift=args.w_wheel_lift,
+        w_rolling_leg_motion=args.w_rolling_leg_motion,
+    )
+    mdp = MDP(spec, cmd, default_q=default_q, cfg=reward_cfg, qd_limit=qd_lim[0] * 1.5, terrain=terrain)
     env = Go2WSim(
         sim,
         scene,
@@ -149,15 +204,18 @@ def main() -> None:
         z_stand=z_reset,
         friction=args.friction,
         com_random=tuple(args.com_random),
+        terrain=terrain,
     )
 
     # 3. Networks & Optimizers
     K, Hh, HZ = args.goal_frames, args.hist, args.horizon
     GOAL_DIM = CMD_DIM * K
-    CRITIC_IN = mdp.inv_dim + mdp.critic_extra + GOAL_DIM
+    CRITIC_IN = mdp.inv_dim + mdp.critic_extra + GOAL_DIM + terrain_dim
 
-    wm = WorldModel(mdp.inv_dim, spec.na, mdp.xi_dim, mdp.wm_out_dim, hidden=args.wm_hidden).to(dev)
-    pi = Policy(mdp.obs_dim, spec.na, GOAL_DIM, hist=Hh).to(dev)
+    wm = WorldModel(
+        mdp.inv_dim, spec.na, mdp.xi_dim, mdp.wm_out_dim, hidden=args.wm_hidden, terrain_dim=terrain_dim
+    ).to(dev)
+    pi = Policy(mdp.obs_dim, spec.na, GOAL_DIM, hist=Hh, scan_dim=scan_dim).to(dev)
     critic = Critic(CRITIC_IN).to(dev)
 
     opt_wm = torch.optim.Adam(wm.parameters(), lr=args.lr)
@@ -169,6 +227,9 @@ def main() -> None:
     ramp_start = args.wm_only_iters
     collapse_strikes = 0
     last_healthy_ckpt: str | None = None
+
+    if args.resume and args.init_from:
+        raise SystemExit("[train] Provide at most one of --resume or --init_from")
 
     if args.resume:
         if not os.path.exists(args.resume):
@@ -186,6 +247,12 @@ def main() -> None:
         sim_steps = int(ck.get("sim_steps", 0))
         last_healthy_ckpt = args.resume
         print(f"[train] resumed from {args.resume} @ it {start_it}", flush=True)
+    elif args.init_from:
+        if not os.path.exists(args.init_from):
+            raise SystemExit(f"[train] --init_from file not found: {args.init_from}")
+        ck = torch.load(args.init_from, map_location=dev, weights_only=False)
+        exp_info = load_warmstart(ck, wm, pi, critic)
+        print(f"[train] warm-started from {args.init_from} (expanded inputs: {exp_info})", flush=True)
 
     err_floor = torch.cat(
         (
@@ -199,12 +266,20 @@ def main() -> None:
     ).to(dev)
 
     # 4. Hot rollout / loss functions
+    def _critic_input(S, f, xi_n, a_back_h, g):
+        parts = [mdp.critic_features(S, f, xi_n, a_back_h), g]
+        if terrain is not None:
+            parts.append(terrain.relief(S[0], S[1]))
+        return torch.cat(parts, dim=-1)
+
     def _wm_rollout(s, a, xi):
         k = a.shape[1]
         S = mdp.unflatten_state(s[:, 0])
         preds = []
         for j in range(k):
-            S = wm.step(S, a[:, j], normalize_xi(xi[:, j]))
+            rel = terrain.relief(S[0], S[1]) if terrain is not None else None
+            hg = terrain.height(S[0][..., :2]) if terrain is not None else None
+            S = wm.step(S, a[:, j], normalize_xi(xi[:, j]), relief=rel, h_ground=hg)
             preds.append(S)
         return tuple(torch.stack([P[i] for P in preds], dim=1) for i in range(6))
 
@@ -216,8 +291,11 @@ def main() -> None:
         return (e * mask).sum() / denom, (e[:, -1] * mask[:, -1]).sum() / mask[:, -1].sum().clamp(min=1.0)
 
     def _imag_step(S, o_hist, f, xi_n, g):
-        a = torch.clamp(pi(o_hist, g), -spec.action_clip, spec.action_clip)
-        S1 = mdp.sanitize(wm.step(S, a, xi_n))
+        rel = terrain.relief(S[0], S[1]) if terrain is not None else None
+        hg = terrain.height(S[0][..., :2]) if terrain is not None else None
+        scan = mdp.add_scan_noise(rel) if (scan_dim > 0 and rel is not None) else None
+        a = torch.clamp(pi(o_hist, g, scan=scan), -spec.action_clip, spec.action_clip)
+        S1 = mdp.sanitize(wm.step(S, a, xi_n, relief=rel, h_ground=hg))
         o1 = mdp.add_noise(mdp.obs(S1, a))
         o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), dim=1)
         f1 = f + 1
@@ -245,6 +323,10 @@ def main() -> None:
     ou_drive = torch.zeros(args.num_envs, 2, device=dev)  # structured (common_vel, diff_yaw) wheel excitation
     wheel_names = [spec.joint_names[i] for i in spec.wheel_idx]
     wheel_side = torch.tensor([1.0 if ("FL_" in n or "RL_" in n) else -1.0 for n in wheel_names], device=dev)
+    # Damp hip exploration noise so random exploration does not violently splay hips sideways
+    act_noise_mult = torch.ones(spec.na, device=dev)
+    if spec.hip_local_idx:
+        act_noise_mult[torch.tensor(spec.hip_local_idx, dtype=torch.long, device=dev)] = 0.35
     obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
     def sample_wm_batch() -> dict[str, torch.Tensor]:
@@ -369,7 +451,7 @@ def main() -> None:
         r_sum = (c_t * r).detach().sum(dim=0)
         rews, dones = r.detach(), d.detach()
 
-        v_boot = critic(torch.cat((mdp.critic_features(S, f, xi_n, a_back_seq[-1]), g), dim=-1))
+        v_boot = critic(_critic_input(S, f, xi_n, a_back_seq[-1], g))
         J = J + (args.gamma**HZ) * c_end * v_boot
 
         loss = -J.mean()
@@ -393,7 +475,7 @@ def main() -> None:
             g_c = torch.cat((g0.unsqueeze(0), torch.stack(Gs, dim=0)), dim=0).flatten(0, 1)
             ab_c = torch.cat((a_back_0.unsqueeze(0), a_back_seq.detach()), dim=0).flatten(0, 1)
             xi_c = xi_n.unsqueeze(0).expand(HZ + 1, -1, -1).flatten(0, 1)
-            X = torch.cat((mdp.critic_features(S_c, f_c, xi_c, ab_c), g_c), dim=-1).view(HZ + 1, B, -1)
+            X = _critic_input(S_c, f_c, xi_c, ab_c, g_c).view(HZ + 1, B, -1)
 
         critic.norm.update(X)
         with torch.no_grad():
@@ -422,17 +504,23 @@ def main() -> None:
                 if torch.isfinite(gn_v):
                     opt_v.step()
 
-        return loss.detach(), v_loss.detach(), (r_sum / HZ / MAX_STEP_REWARD).mean(), gn.detach(), c_end.mean().detach()
+        return loss.detach(), v_loss.detach(), (r_sum / HZ / mdp.max_step_reward).mean(), gn.detach(), c_end.mean().detach()
 
     # 6. Collect
-    stats = {k: [] for k in ("r", "ep_len", "ep_ret", "term", "done", "ab_rms", "abz_rms", "aberr_rms", "jerk", "e_vx", "e_wz")}
+    stats = {
+        k: []
+        for k in ("r", "ep_len", "ep_ret", "term", "done", "ab_rms", "abz_rms", "aberr_rms", "jerk", "e_vx", "e_wz", "hip_deg")
+    }
     agg = {k: [] for k in ("wm", "wm8", "pi", "v", "ir", "gn", "surv")}
 
     @torch.no_grad()
     def collect(n_steps: int, warmup_explore: bool = False) -> None:
         nonlocal obs_hist, ou_noise, ou_drive, sim_steps
-        sigma_ou = args.explore_noise * math.sqrt(2.0 * args.explore_theta)
-        sigma_drv = (1.6 if warmup_explore else 0.5) * math.sqrt(2.0 * 1.2)
+        # Warm-started Stage-2 policy already walks cleanly; use moderate exploration during WM adaptation
+        ou_scale = 0.15 if (warmup_explore and args.init_from) else args.explore_noise
+        sigma_ou = ou_scale * math.sqrt(2.0 * args.explore_theta)
+        drv_scale = 0.4 if (warmup_explore and args.init_from) else (1.6 if warmup_explore else 0.5)
+        sigma_drv = drv_scale * math.sqrt(2.0 * 1.2)
         for _ in range(n_steps):
             S = env.state()
             o = mdp.add_noise(mdp.obs(S, env.a_prev))
@@ -448,7 +536,12 @@ def main() -> None:
             pi.obs_norm.update(o)
             pi.goal_norm.update(g)
 
-            a_det = pi(obs_hist, g)
+            scan = None
+            if scan_dim > 0 and terrain is not None:
+                scan = mdp.add_scan_noise(terrain.relief(S[0], S[1]))
+                pi.scan_norm.update(scan)
+
+            a_det = pi(obs_hist, g, scan=scan)
             ou_noise = ou_noise * (1.0 - args.explore_theta * CONTROL_DT) + sigma_ou * math.sqrt(CONTROL_DT) * torch.randn_like(a_det)
             ou_drive = ou_drive * (1.0 - 1.2 * CONTROL_DT) + sigma_drv * math.sqrt(CONTROL_DT) * torch.randn_like(ou_drive)
             ou_structured = ou_noise.clone()
@@ -461,23 +554,27 @@ def main() -> None:
                 noise = torch.where(use_ou[:, None], ou_structured, args.action_noise * torch.randn_like(a_det))
             else:
                 noise = torch.where(explore_mask[:, None], ou_structured, args.action_noise * torch.randn_like(a_det))
+            noise = noise * act_noise_mult.unsqueeze(0)
             a = torch.clamp(a_det + noise, -spec.action_clip, spec.action_clip)
 
             out = env.step(a)
             buffer.add(out)
             S0, S1 = mdp.unflatten_state(out["s"]), mdp.unflatten_state(out["s1"])
-            wm.in_norm.update(wm.inputs(S0, out["a"], normalize_xi(out["xi"])))
+            rel0 = terrain.relief(S0[0], S0[1]) if terrain is not None else None
+            hg0 = terrain.height(S0[0][..., :2]) if terrain is not None else None
+            wm.in_norm.update(wm.inputs(S0, out["a"], normalize_xi(out["xi"]), relief=rel0, h_ground=hg0))
             wm.out_norm.update(wm.targets(S0, S1))
             sim_steps += args.num_envs
 
             terms = out["terms"]
-            stats["r"].append(float(out["r"].mean() / MAX_STEP_REWARD))
+            stats["r"].append(float(out["r"].mean() / mdp.max_step_reward))
             stats["ab_rms"].append(float(torch.sqrt((terms["a_back_norm"] ** 2).mean())))
             stats["abz_rms"].append(float(torch.sqrt((terms["a_back_z_abs"] ** 2).mean())))
             stats["aberr_rms"].append(float(torch.sqrt((terms["a_back_err_norm"] ** 2).mean())))
             stats["jerk"].append(float(terms["jerk_norm"].mean()))
             stats["e_vx"].append(float(terms["e_vx"].mean()))
             stats["e_wz"].append(float(terms["e_wz"].mean()))
+            stats["hip_deg"].append(math.degrees(float(terms["hip_dev_rms"].mean())))
             if "ep_len" in out:
                 stats["ep_len"].append(float(out["ep_len"].mean()))
                 stats["ep_ret"].append(float(out["ep_ret_norm"].mean()))
@@ -496,6 +593,8 @@ def main() -> None:
             "wall_time": time.time() - t_start,
             "sim_steps": sim_steps,
             "z_stand": z_stand,
+            "terrain_dim": terrain_dim,
+            "scan_dim": scan_dim,
             "default_q": default_q.cpu(),
             "args": vars(args),
             "spec": spec.to_meta(),
@@ -505,12 +604,22 @@ def main() -> None:
         torch.save(ck, last_path + ".tmp")
         os.replace(last_path + ".tmp", last_path)
         if full:
-            small = {k: ck[k] for k in ("pi", "wm", "critic", "iteration", "wall_time", "sim_steps", "z_stand", "default_q", "args", "spec", "saved_at")}
+            small = {
+                k: ck[k]
+                for k in (
+                    "pi", "wm", "critic", "iteration", "wall_time", "sim_steps",
+                    "z_stand", "terrain_dim", "scan_dim", "default_q", "args", "spec", "saved_at",
+                )
+            }
             cpath = os.path.join(args.log_dir, f"ckpt_{it_num:06d}.pt")
             torch.save(small, cpath + ".tmp")
             os.replace(cpath + ".tmp", cpath)
             return cpath
         return last_path
+
+    t_start = time.time() - wall_offset
+    if args.init_from and start_it == 0:
+        last_healthy_ckpt = save_ckpt(0, full=False)
 
     if start_it == 0:
         collect(args.warmup_steps, warmup_explore=True)
@@ -520,7 +629,7 @@ def main() -> None:
     if os.path.getsize(log_path) == 0:
         log_f.write(
             "iteration,wall_min,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gn,imag_surv,"
-            "sim_rew,ep_len,term_frac,ab_rms,abz_rms,aberr_rms,jerk,e_vx,e_wz,it_per_s,lr\n"
+            "sim_rew,ep_len,term_frac,ab_rms,abz_rms,aberr_rms,jerk,e_vx,e_wz,hip_deg,it_per_s,lr\n"
         )
 
     t_start = time.time() - wall_offset
@@ -568,7 +677,7 @@ def main() -> None:
                 it + 1, wall_min, sim_steps, avg(agg["wm"]), avg(agg["wm8"]), avg(agg["pi"]), avg(agg["v"]),
                 avg(agg["ir"]), avg(agg["gn"]), avg(agg["surv"]), avg(stats["r"]), avg(stats["ep_len"]),
                 term_frac, avg(stats["ab_rms"]), avg(stats["abz_rms"]), avg(stats["aberr_rms"]),
-                avg(stats["jerk"]), avg(stats["e_vx"]), avg(stats["e_wz"]), ips, lr,
+                avg(stats["jerk"]), avg(stats["e_vx"]), avg(stats["e_wz"]), avg(stats["hip_deg"]), ips, lr,
             ]
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
@@ -578,7 +687,7 @@ def main() -> None:
                 f"imag_r {row[7]:.3f} surv {row[9]:.3f} | "
                 f"sim_r {row[10]:.3f} ep {row[11]:.0f} term {term_frac:.2f} | "
                 f"a_back {row[13]:.2f} (az {row[14]:.2f} err {row[15]:.2f}) | "
-                f"e_vx {row[17]:.3f} e_wz {row[18]:.3f} | {ips:.1f} it/s",
+                f"e_vx {row[17]:.3f} e_wz {row[18]:.3f} hip {row[19]:.2f}deg | {ips:.1f} it/s",
                 flush=True,
             )
 

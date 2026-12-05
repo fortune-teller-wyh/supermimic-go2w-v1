@@ -255,6 +255,63 @@ class CommandLib:
         names = ["accel_brake", "brisk_step", "slalom_turn", "sine_speed", "pivot_and_go"]
         return CommandLib(torch.cat(clips, dim=0), [T] * len(clips), device=device, names=names, dt=dt)
 
+    @staticmethod
+    def eval_suite_stage2(z_stand: float, device: str, dt: float = CONTROL_DT) -> "CommandLib":
+        """Deterministic Stage-2 active-suspension evaluation scenarios paired with `eval_stage2` terrain lanes.
+
+        Each clip is 400 steps (8.0 s @ 50 Hz):
+          0. sine_waves:      straight cruise +1.0 m/s across 10 cm peak-to-peak longitudinal sine waves
+          1. speed_bumps:     straight cruise +0.9 m/s across 4 raised-cosine speed bumps (H=5.5 cm)
+          2. asym_moguls:     straight cruise +0.9 m/s across staggered L/R checkerboard moguls
+          3. slalom_rough:    slalom cruise (+0.8 m/s, wz=+/-0.9 rad/s) over smooth random undulations
+          4. pivot_and_bumps: symmetric in-place yaw (+1.2 -> -1.2 rad/s, net yaw=0) then +1.0 m/s over bumps
+        """
+        T = 400
+        t = torch.arange(T, dtype=torch.float32) * dt
+
+        def ramp_segment(vals_and_times: list[tuple[float, float, float]]) -> torch.Tensor:
+            out = torch.zeros(T, CMD_DIM, dtype=torch.float32)
+            out[:, 3] = z_stand
+            t_prev, vx_p, wz_p = 0.0, 0.0, 0.0
+            for t_end, vx_n, wz_n in vals_and_times:
+                mask = (t >= t_prev) & (t < t_end)
+                if mask.any():
+                    u = ((t[mask] - t_prev) / max(t_end - t_prev, 1e-6)).clamp(0.0, 1.0)
+                    s = 0.5 * (1.0 - torch.cos(math.pi * u))
+                    out[mask, 0] = vx_p + s * (vx_n - vx_p)
+                    out[mask, 2] = wz_p + s * (wz_n - wz_p)
+                t_prev, vx_p, wz_p = t_end, vx_n, wz_n
+            out[t >= t_prev, 0] = vx_p
+            out[t >= t_prev, 2] = wz_p
+            return out
+
+        c0 = ramp_segment([(0.3, 0.0, 0.0), (1.0, 1.0, 0.0), (8.0, 1.0, 0.0)])
+        c1 = ramp_segment([(0.3, 0.0, 0.0), (1.0, 0.9, 0.0), (8.0, 0.9, 0.0)])
+        c2 = ramp_segment([(0.3, 0.0, 0.0), (1.0, 0.9, 0.0), (8.0, 0.9, 0.0)])
+
+        c3 = torch.zeros(T, CMD_DIM, dtype=torch.float32)
+        env = torch.ones(T)
+        env[:40] = 0.5 * (1.0 - torch.cos(math.pi * torch.linspace(0.0, 1.0, 40)))
+        c3[:, 0] = 0.8 * env
+        c3[:, 2] = 0.9 * torch.sin(2.0 * math.pi * 0.28 * t) * env
+        c3[:, 3] = z_stand
+
+        # Exact zero net yaw integral (+0.36 + 1.20 + 0 - 1.20 - 0.36 = 0) so launch faces +X into speed bumps
+        c4 = ramp_segment([
+            (0.4, 0.0, 0.0),
+            (1.0, 0.0, 1.2),
+            (2.0, 0.0, 1.2),
+            (2.8, 0.0, -1.2),
+            (3.8, 0.0, -1.2),
+            (4.4, 0.0, 0.0),
+            (5.0, 1.0, 0.0),
+            (8.0, 1.0, 0.0),
+        ])
+
+        clips = [c0, c1, c2, c3, c4]
+        names = ["sine_waves", "speed_bumps", "asym_moguls", "slalom_rough", "pivot_and_bumps"]
+        return CommandLib(torch.cat(clips, dim=0), [T] * len(clips), device=device, names=names, dt=dt)
+
     def cmd_at(self, f: torch.Tensor) -> torch.Tensor:
         return self.cmd[f]
 

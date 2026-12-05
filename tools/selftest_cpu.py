@@ -16,22 +16,28 @@ if REPO not in sys.path:
 from supermimic_go2w.buffer import RareWindowArchive, ReplayBuffer  # noqa: E402
 from supermimic_go2w.command import CMD_DIM, CommandLib  # noqa: E402
 from supermimic_go2w.mdp import MDP, RewardCfg, compute_back_acceleration, normalize_xi  # noqa: E402
-from supermimic_go2w.networks import Critic, Policy, WorldModel  # noqa: E402
+from supermimic_go2w.networks import Critic, Policy, WorldModel, load_warmstart  # noqa: E402
 from supermimic_go2w.rotations import mat_to_quat, quat_to_mat, so3_exp, so3_log, yaw_mat  # noqa: E402
-from supermimic_go2w.spec import CANONICAL_JOINTS, CONTROL_DT, build_spec, default_joint_pos_for_names  # noqa: E402
+from supermimic_go2w.spec import (  # noqa: E402
+    ACTION_SCALE_HIP,
+    CANONICAL_JOINTS,
+    CONTROL_DT,
+    EFFORT_LIMIT_CALF,
+    EFFORT_LIMIT_HIP,
+    build_spec,
+    default_joint_pos_for_names,
+)
+from supermimic_go2w.terrain import TERRAIN_DIM, HeightfieldTerrain, build_terrain  # noqa: E402
 
 
 def test_rotations() -> None:
     torch.manual_seed(0)
     rv = torch.randn(32, 3) * 0.8
     R = so3_exp(rv)
-    # Orthogonality
     I = torch.eye(3).expand(32, 3, 3)
     assert torch.allclose(R @ R.transpose(-1, -2), I, atol=1e-5)
-    # Round-trip quat and log
     assert torch.allclose(quat_to_mat(mat_to_quat(R)), R, atol=1e-5)
     assert torch.allclose(so3_log(R), rv, atol=1e-4)
-    # yaw_mat extracts pure z-rotation
     yaw_ang = torch.linspace(-math.pi, math.pi, 16)
     Rz = so3_exp(torch.stack((torch.zeros_like(yaw_ang), torch.zeros_like(yaw_ang), yaw_ang), -1))
     assert torch.allclose(yaw_mat(Rz), Rz, atol=1e-5)
@@ -48,7 +54,6 @@ def test_back_acceleration_physics() -> None:
     q = torch.zeros(1, 12)
     qd = torch.zeros(1, 16)
 
-    # Case 1: Pure linear acceleration a_base = [1.5, -0.5, 2.0]
     a_true = torch.tensor([[1.5, -0.5, 2.0]])
     S0 = (z3, I, z3, z3, q, qd)
     S1 = (z3, I, a_true * dt, z3, q, qd)
@@ -56,9 +61,6 @@ def test_back_acceleration_physics() -> None:
     assert torch.allclose(a_back_h, a_true, atol=1e-5), a_back_h
     assert torch.allclose(alpha_b, z3, atol=1e-5)
 
-    # Case 2: Pure pitch angular acceleration alpha_y = 10 rad/s^2 (starting from omega=0 -> omega1 = 0.2)
-    # Tangential: alpha x r = [0, 10, 0] x [0, 0, h] = [10*h, 0, 0]
-    # Centripetal: w_mid = [0, 0.1, 0], w x (w x r) = [0, 0, -0.01*h]
     w1 = torch.tensor([[0.0, 10.0 * dt, 0.0]])
     S0 = (z3, I, z3, z3, q, qd)
     S1 = (z3, I, z3, w1, q, qd)
@@ -67,7 +69,6 @@ def test_back_acceleration_physics() -> None:
     assert torch.allclose(a_back_h, expected, atol=1e-5), (a_back_h, expected)
     assert torch.allclose(alpha_b, torch.tensor([[0.0, 10.0, 0.0]]), atol=1e-4)
 
-    # Case 3: Pure constant yaw rate omega_z = 2.0 rad/s with r_back on z-axis -> zero back accel!
     wz = torch.tensor([[0.0, 0.0, 2.0]])
     S0 = (z3, I, z3, wz, q, qd)
     S1 = (z3, I, z3, wz, q, qd)
@@ -80,7 +81,6 @@ def test_command_lib() -> None:
     cmd = CommandLib.random("cpu", num_clips=8, clip_frames=400, seed=42)
     assert cmd.cmd.shape == (8 * 400, CMD_DIM)
     assert cmd.acc_ref.shape == (8 * 400, 3)
-    # Centripetal check on eval_suite slalom_turn clip (clip 2): ay_ref == vx * wz
     ev = CommandLib.eval_suite(0.40, "cpu")
     s = int(ev.clip_start[2]) + 100
     vx, _, wz, _ = ev.cmd[s]
@@ -88,6 +88,62 @@ def test_command_lib() -> None:
     g = ev.goal(torch.tensor([0, 10, 399]), K=10)
     assert g.shape == (3, 40)
     print("[PASS] command_lib")
+
+
+def test_v21_anti_splay_and_wheel_fk() -> None:
+    """Verify V2.1 order-independent actuator spec, exact 4-wheel FK, anti-splay, standstill, and soft limits."""
+    # Breadth-first PhysX ordering (all hips, then thighs, then calves, then wheels)
+    bfs_joints = [
+        "FL_hip_joint", "FR_hip_joint", "RL_hip_joint", "RR_hip_joint",
+        "FL_thigh_joint", "FR_thigh_joint", "RL_thigh_joint", "RR_thigh_joint",
+        "FL_calf_joint", "FR_calf_joint", "RL_calf_joint", "RR_calf_joint",
+        "FL_foot_joint", "FR_foot_joint", "RL_foot_joint", "RR_foot_joint",
+    ]
+    q_lo = torch.tensor([-1.0472] * 4 + [-1.57, -1.57, -0.52, -0.52] + [-2.7227] * 4 + [-1e6] * 4)
+    q_hi = torch.tensor([1.0472] * 4 + [3.49, 3.49, 4.54, 4.54] + [-0.8378] * 4 + [1e6] * 4)
+    spec = build_spec(bfs_joints, q_lo=q_lo, q_hi=q_hi)
+    assert spec.hip_local_idx == [0, 1, 2, 3]
+    assert spec.calf_local_idx == [8, 9, 10, 11]
+    assert all(abs(spec.leg_action_scales[i] - ACTION_SCALE_HIP) < 1e-6 for i in spec.hip_local_idx)
+    assert all(abs(spec.leg_effort_limit[i] - EFFORT_LIMIT_HIP) < 1e-6 for i in spec.hip_local_idx)
+    assert all(abs(spec.leg_effort_limit[i] - EFFORT_LIMIT_CALF) < 1e-6 for i in spec.calf_local_idx)
+
+    default_q = default_joint_pos_for_names(bfs_joints, "cpu")
+    cmd = CommandLib.eval_suite(0.40, "cpu")
+    mdp = MDP(spec, cmd, default_q=default_q, cfg=RewardCfg())
+
+    # 1. Wheel FK touch height check: at z = 0.4076 m, default stance puts all 4 wheel bottoms within 1 mm of z=0
+    p_touch = torch.tensor([[0.0, 0.0, 0.4076]])
+    R_id = torch.eye(3).unsqueeze(0)
+    q_def = mdp.default_q_leg.unsqueeze(0)
+    pw, rz = mdp.wheel_geometry(p_touch, R_id, q_def)
+    bottoms = pw[0, :, 2] - rz[0]
+    assert float(bottoms.abs().max()) < 1e-3, f"Expected wheel bottoms near 0, got {bottoms}"
+
+    # 2. Hip splay incurs much stronger penalty than equivalent thigh deviation
+    z3 = torch.zeros(1, 3)
+    qd0 = torch.zeros(1, 16)
+    a0 = torch.zeros(1, 16)
+    f0 = torch.tensor([0], dtype=torch.long)  # standing frame (vx=0, wz=0)
+
+    q_splay = q_def.clone()
+    q_splay[0, spec.hip_local_idx] += 0.25
+    q_flex = q_def.clone()
+    q_flex[0, spec.thigh_local_idx] += 0.25
+    S_base = (torch.tensor([[0.0, 0.0, 0.40]]), R_id, z3, z3, q_def, qd0)
+    S_splay = (torch.tensor([[0.0, 0.0, 0.40]]), R_id, z3, z3, q_splay, qd0)
+    S_flex = (torch.tensor([[0.0, 0.0, 0.40]]), R_id, z3, z3, q_flex, qd0)
+    r_splay, _, t_splay = mdp.reward(S_base, S_splay, f0, a0, a0, terms=True)
+    r_flex, _, _ = mdp.reward(S_base, S_flex, f0, a0, a0, terms=True)
+    assert float(r_splay) < float(r_flex) - 0.005, f"Hip splay should be penalized more than flex: {r_splay} vs {r_flex}"
+    assert abs(math.degrees(float(t_splay["hip_dev_rms"])) - math.degrees(0.25)) < 1e-3
+
+    # 3. Wheel lift penalty activates when lifting robot off flat ground
+    S_air = (torch.tensor([[0.0, 0.0, 0.46]]), R_id, z3, z3, q_def, qd0)
+    _, _, t_air = mdp.reward(S_base, S_air, f0, a0, a0, terms=True)
+    assert float(t_air["wheel_lift_pen"]) < -1e-4, f"Expected wheel_lift_pen < 0 when lifted, got {t_air['wheel_lift_pen']}"
+    assert float(t_air["wheel_lift_m"]) > 0.04
+    print(f"[PASS] v21_anti_splay_and_wheel_fk (bottom_err={float(bottoms.abs().max()):.2e}m)")
 
 
 def test_wm_bptt_and_buffer() -> None:
@@ -104,7 +160,6 @@ def test_wm_bptt_and_buffer() -> None:
     pi = Policy(mdp.obs_dim, spec.na, CMD_DIM * K, hist=Hh, enc_hidden=(64,), dec_hidden=(128, 64))
     critic = Critic(mdp.inv_dim + mdp.critic_extra + CMD_DIM * K, hidden=(64, 64))
 
-    # Zero-delta WorldModel step check
     p = torch.tensor([[0.0, 0.0, 0.40]]).repeat(B, 1)
     R = torch.eye(3).unsqueeze(0).repeat(B, 1, 1)
     v = torch.randn(B, 3) * 0.2
@@ -123,7 +178,6 @@ def test_wm_bptt_and_buffer() -> None:
     tgt = wm.targets(S0, S_next)
     assert tgt.shape == (B, 40)
 
-    # Make WM weights non-zero so gradients actually pass through WM -> S_next -> a_back -> reward -> pi!
     with torch.no_grad():
         wm.net[-1].weight.normal_(0.0, 0.05)
 
@@ -173,7 +227,6 @@ def test_wm_bptt_and_buffer() -> None:
     assert math.isfinite(enc_grad) and enc_grad > 0.0, f"bad enc_grad={enc_grad}"
     assert math.isfinite(dec_grad) and dec_grad > 0.0, f"bad dec_grad={dec_grad}"
 
-    # ReplayBuffer + RareWindowArchive check
     buf = ReplayBuffer(T=32, N=4, device="cpu", state_dim=mdp.state_dim, act_dim=spec.na, xi_dim=mdp.xi_dim)
     arch = RareWindowArchive(capacity=64, k=8, state_dim=mdp.state_dim, act_dim=spec.na, xi_dim=mdp.xi_dim, device="cpu")
     for step_i in range(20):
@@ -200,9 +253,125 @@ def test_wm_bptt_and_buffer() -> None:
     print(f"[PASS] wm_bptt_and_buffer (enc_grad={enc_grad:.3e}, dec_grad={dec_grad:.3e})")
 
 
+def test_stage2_terrain_and_warmstart() -> None:
+    torch.manual_seed(7)
+    t_eval = build_terrain("eval_stage2", device="cpu", scale=1.0)
+    assert t_eval is not None and t_eval.terrain_dim == TERRAIN_DIM
+    mesh = t_eval.to_trimesh()
+    verts = torch.from_numpy(mesh.vertices.copy()).float()
+    faces = torch.from_numpy(mesh.faces.copy()).long()
+    sample_f = faces[:: max(len(faces) // 256, 1)]
+    bary = torch.tensor([0.25, 0.35, 0.40], dtype=torch.float32)
+    tri_pts = (
+        bary[0] * verts[sample_f[:, 0]]
+        + bary[1] * verts[sample_f[:, 1]]
+        + bary[2] * verts[sample_f[:, 2]]
+    )
+    z_q = t_eval.height(tri_pts[:, :2])
+    max_err = float((z_q - tri_pts[:, 2]).abs().max())
+    assert max_err < 1e-5, f"heightfield/trimesh mismatch: {max_err}"
+
+    xs = torch.linspace(2.0, 10.0, 200)
+    lane0_xy = torch.stack((xs, torch.full_like(xs, -12.0)), dim=-1)
+    h_raw = t_eval.height(lane0_xy)
+    h_sm = t_eval.smooth_height(lane0_xy)
+    assert float(h_raw.abs().max()) > 0.045
+    assert float(h_sm.abs().max()) < 0.010, f"smooth_height should attenuate 2m wave, got {float(h_sm.abs().max())}"
+
+    t_flat = HeightfieldTerrain(torch.zeros(32, 32).numpy(), -2.0, -2.0, 0.125, device="cpu")
+    p0 = torch.tensor([[0.0, 0.0, 0.40]])
+    R0 = torch.eye(3).unsqueeze(0)
+    assert t_flat.relief(p0, R0).abs().max().item() == 0.0
+
+    spec = build_spec(CANONICAL_JOINTS)
+    default_q = default_joint_pos_for_names(CANONICAL_JOINTS, "cpu")
+    cmd = CommandLib.eval_suite_stage2(0.40, "cpu")
+    mdp1 = MDP(spec, cmd, default_q=default_q, cfg=RewardCfg())
+    mdp2 = MDP(spec, cmd, default_q=default_q, cfg=RewardCfg(), terrain=t_eval)
+    K, Hh, B = 10, 8, 8
+    G = CMD_DIM * K
+
+    wm1 = WorldModel(mdp1.inv_dim, spec.na, mdp1.xi_dim, mdp1.wm_out_dim, hidden=(128, 128), terrain_dim=0)
+    pi1 = Policy(mdp1.obs_dim, spec.na, G, hist=Hh, enc_hidden=(64,), dec_hidden=(128, 64), scan_dim=0)
+    cr1 = Critic(mdp1.inv_dim + mdp1.critic_extra + G, hidden=(64, 64))
+    with torch.no_grad():
+        wm1.net[-1].weight.normal_(0.0, 0.05)
+        wm1.in_norm.mean.normal_(0.0, 0.2)
+        wm1.in_norm.var.uniform_(0.5, 2.0)
+        cr1.norm.mean.normal_(0.0, 0.2)
+    ck1 = {"wm": wm1.state_dict(), "pi": pi1.state_dict(), "critic": cr1.state_dict()}
+
+    for scan_dim in (0, TERRAIN_DIM):
+        wm2 = WorldModel(mdp2.inv_dim, spec.na, mdp2.xi_dim, mdp2.wm_out_dim, hidden=(128, 128), terrain_dim=TERRAIN_DIM)
+        pi2 = Policy(mdp2.obs_dim, spec.na, G, hist=Hh, enc_hidden=(64,), dec_hidden=(128, 64), scan_dim=scan_dim)
+        cr2 = Critic(mdp2.inv_dim + mdp2.critic_extra + G + TERRAIN_DIM, hidden=(64, 64))
+        load_warmstart(ck1, wm2, pi2, cr2)
+
+        p = torch.stack((torch.linspace(1.5, 6.0, B), torch.full((B,), -12.0), torch.full((B,), 0.40)), dim=-1)
+        hg = t_eval.height(p[:, :2])
+        p_world = torch.stack((p[:, 0], p[:, 1], hg + 0.40), dim=-1)
+        R = so3_exp(torch.randn(B, 3) * 0.1)
+        v = torch.randn(B, 3) * 0.3
+        w = torch.randn(B, 3) * 0.1
+        q = mdp2.default_q_leg.unsqueeze(0).repeat(B, 1) + 0.03 * torch.randn(B, 12)
+        qd = torch.randn(B, 16) * 0.5
+        S1_flat = (p, R, v, w, q, qd)
+        S2_world = (p_world, R, v, w, q, qd)
+        a = torch.randn(B, 16) * 0.2
+        xi_n = normalize_xi(torch.ones(B, mdp2.xi_dim))
+        rel = t_eval.relief(p_world, R)
+        assert float(rel.abs().max()) > 0.01
+
+        S1_out = wm1.step(S1_flat, a, xi_n)
+        S2_out = wm2.step(S2_world, a, xi_n, relief=rel, h_ground=hg)
+        assert torch.allclose(S1_out[0][:, 2], S2_out[0][:, 2] - hg, atol=1e-5)
+        assert torch.allclose(S1_out[4], S2_out[4], atol=1e-5)
+
+        o_hist = mdp2.obs(S2_world, torch.zeros(B, 16)).unsqueeze(1).repeat(1, Hh, 1)
+        f = torch.zeros(B, dtype=torch.long)
+        g = cmd.goal(f, K)
+        a1 = pi1(o_hist, g)
+        a2 = pi2(o_hist, g, scan=rel if scan_dim > 0 else None)
+        assert torch.allclose(a1, a2, atol=1e-6), (a1 - a2).abs().max()
+
+        ab = torch.randn(B, 3) * 0.5
+        c1 = cr1(torch.cat((mdp1.critic_features(S1_flat, f, xi_n, ab), g), dim=-1))
+        c2 = cr2(torch.cat((mdp2.critic_features(S2_world, f, xi_n, ab, h_ground=hg, h_smooth=hg), g, rel), dim=-1))
+        assert torch.allclose(c1, c2, atol=1e-5), (c1 - c2).abs().max()
+
+    t_mix = build_terrain("mixed", device="cpu", scale=1.0, seed=0)
+    assert t_mix is not None
+    mdp_m = MDP(spec, cmd, default_q=default_q, cfg=RewardCfg(w_track_ang=2.0, w_track_ang_sq=-1.2), terrain=t_mix)
+    wm_m = WorldModel(mdp_m.inv_dim, spec.na, mdp_m.xi_dim, mdp_m.wm_out_dim, hidden=(128, 128), terrain_dim=TERRAIN_DIM)
+    pi_m = Policy(mdp_m.obs_dim, spec.na, G, hist=Hh, enc_hidden=(64,), dec_hidden=(128, 64), scan_dim=TERRAIN_DIM)
+    with torch.no_grad():
+        wm_m.net[-1].weight.normal_(0.0, 0.05)
+    S = S2_world
+    o_hist = mdp_m.obs(S, torch.zeros(B, 16)).unsqueeze(1).repeat(1, Hh, 1)
+    f = torch.zeros(B, dtype=torch.long)
+    a_prev = torch.zeros(B, 16)
+    r_tot = torch.zeros(B)
+    for _ in range(4):
+        rel = t_mix.relief(S[0], S[1])
+        hg = t_mix.height(S[0][:, :2])
+        a_cur = torch.clamp(pi_m(o_hist, cmd.goal(f, K), scan=rel), -spec.action_clip, spec.action_clip)
+        S1 = mdp_m.sanitize(wm_m.step(S, a_cur, xi_n, relief=rel, h_ground=hg))
+        r_step, _ = mdp_m.reward(S, S1, f + 1, a_cur, a_prev, terms=False)
+        r_tot = r_tot + r_step
+        o1 = mdp_m.obs(S1, a_cur)
+        o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), dim=1)
+        S, a_prev, f = S1, a_cur, f + 1
+    (-r_tot.mean()).backward()
+    scan_grad = float(pi_m.dec[0].weight.grad[:, -TERRAIN_DIM:].abs().sum().item())
+    assert math.isfinite(scan_grad) and scan_grad > 0.0, f"bad scan_grad={scan_grad}"
+    print(f"[PASS] stage2_terrain_and_warmstart (mesh_err={max_err:.2e}, scan_grad={scan_grad:.3e})")
+
+
 if __name__ == "__main__":
     test_rotations()
     test_back_acceleration_physics()
     test_command_lib()
+    test_v21_anti_splay_and_wheel_fk()
     test_wm_bptt_and_buffer()
+    test_stage2_terrain_and_warmstart()
     print("ALL CPU SELFTESTS PASSED.")

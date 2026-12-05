@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""Analytic differentiable MDP for Go2-W smooth back-center acceleration minimization."""
+"""Analytic differentiable MDP for Go2-W smooth back-center acceleration & active suspension (V2.1).
+
+Incorporates official Go2-W kinematics/actuator limits and key lessons from go2w-supermimic:
+  - Anti-splay hip abduction constraint (strong hip posture + velocity penalty, terrain-relaxed thigh/calf)
+  - Standstill braking penalty at zero command
+  - Soft joint position limit penalty (0.9x URDF limits)
+  - Differentiable 4-wheel forward kinematics + terrain-gated unnecessary wheel-lift & jitter suppression
+"""
 
 from __future__ import annotations
 
@@ -10,17 +17,21 @@ import torch
 from .rotations import mat_to_6d, mat_to_quat, quat_to_mat, yaw_mat
 from .spec import (
     ACTION_SCALE_WHEEL,
+    CALF_LENGTH,
     CONTROL_DT,
-    EFFORT_LIMIT_LEG,
     EFFORT_LIMIT_WHEEL,
-    KD_LEG,
+    HIP_OFFSETS_B,
     KD_WHEEL,
-    KP_LEG,
+    THIGH_LENGTH,
+    THIGH_Y_OFFSET,
+    WHEEL_HALF_WIDTH,
+    WHEEL_RADIUS,
     WHEEL_VEL_LIMIT,
+    WHEEL_Y_EXTRA,
     RobotSpec,
 )
 
-# Max positive reward rate = 2.0 (lin) + 1.2 (ang) + 1.0 (height) + 1.0 (orient) + 1.5 (smooth_acc) = 6.7
+# Max positive reward rate (nominal Stage-1 default = 6.7; dynamically updated from RewardCfg)
 MAX_STEP_REWARD = 6.7 * CONTROL_DT
 XI_DIM = 4  # [friction(1), com_offset(3)]
 
@@ -58,31 +69,41 @@ class RewardCfg:
     ang_acc_clip: float = 20.0
     jerk_clip: float = 40.0
 
-    # --- Motion & actuator regularization ---
+    # --- Motion, anti-splay posture & actuator regularization (V2.1) ---
     w_lin_vel_z: float = -0.50
     w_ang_vel_xy: float = -0.05
-    w_leg_pos: float = -0.15         # gentle return to standing posture (leaves room for suspension)
+    w_leg_pos: float = -0.08          # thigh/calf posture return (relaxed on undulating bumps)
+    w_hip_pos: float = -8.00          # strong anti-splay hip abduction constraint (always active!)
+    w_hip_vel: float = -0.06          # damp lateral hip chatter
     w_leg_vel: float = -0.005
     w_wheel_vel: float = -2e-5
     w_action_rate: float = -0.02
     w_joint_torque: float = -5e-5
     w_wheel_power: float = -2e-4
 
+    # --- V2.1 go2w-supermimic inspired terms ---
+    w_dof_limits: float = -1.50       # soft joint limit violation penalty (0.9x URDF limits)
+    soft_limit_factor: float = 0.90
+    w_standstill: float = -1.50       # zero-command braking (suppress creep & wheel spin)
+    w_wheel_lift: float = -0.25       # terrain-gated unnecessary wheel lift penalty (flat segments only)
+    w_rolling_leg_motion: float = -0.005  # terrain-gated flat-ground leg jitter penalty
+
     # --- Termination ---
     w_termination: float = -15.0
     term_height: float = 0.18
-    term_tilt_cos: float = 0.707     # cos(45 deg)
+    term_tilt_cos: float = 0.707      # cos(45 deg)
     term_speed: float = 12.0
 
 
-def invariant_features(S) -> torch.Tensor:
+def invariant_features(S, h_ground: torch.Tensor | None = None) -> torch.Tensor:
     """Yaw- and xy-position-invariant state features for WorldModel and Critic."""
     p, R, v, w, q, qd = S
     H = yaw_mat(R)
     Rt = R.transpose(-1, -2)
+    z_feat = (p[..., 2] - h_ground).unsqueeze(-1) if h_ground is not None else p[..., 2:3]
     return torch.cat(
         (
-            p[..., 2:3],
+            z_feat,
             mat_to_6d(H.transpose(-1, -2) @ R),
             (Rt @ v.unsqueeze(-1)).squeeze(-1),
             (Rt @ w.unsqueeze(-1)).squeeze(-1),
@@ -143,13 +164,15 @@ class MDP:
         xi_dim: int = XI_DIM,
         qd_limit: torch.Tensor | None = None,
         terrain_dim: int = 0,
+        terrain=None,
     ):
         self.spec = spec
         self.cmd = cmd
         self.cfg = cfg or RewardCfg()
         self.dev = cmd.cmd.device
         self.xi_dim = int(xi_dim)
-        self.terrain_dim = int(terrain_dim)
+        self.terrain = terrain
+        self.terrain_dim = int(terrain.terrain_dim) if terrain is not None else int(terrain_dim)
         self.dt = float(spec.control_dt)
 
         self.nq, self.nd, self.na, self.nj = spec.nq, spec.nd, spec.na, spec.nj
@@ -159,6 +182,24 @@ class MDP:
         self.wheel_idx_t = torch.tensor(spec.wheel_idx, dtype=torch.long, device=self.dev)
         self.leg_scales_t = torch.tensor(spec.leg_action_scales, dtype=torch.float32, device=self.dev)
         self.r_back_b = torch.tensor(spec.back_offset, dtype=torch.float32, device=self.dev)
+
+        # Per-joint-type indices inside 12-dim q_leg (order-independent)
+        self.hip_loc_t = torch.tensor(spec.hip_local_idx, dtype=torch.long, device=self.dev)
+        self.flex_loc_t = torch.tensor(
+            list(spec.thigh_local_idx) + list(spec.calf_local_idx), dtype=torch.long, device=self.dev
+        )
+        self.leg_kp_t = torch.tensor(spec.leg_kp, dtype=torch.float32, device=self.dev)
+        self.leg_kd_t = torch.tensor(spec.leg_kd, dtype=torch.float32, device=self.dev)
+        self.leg_effort_t = torch.tensor(spec.leg_effort_limit, dtype=torch.float32, device=self.dev)
+
+        # Wheel forward-kinematics buffers (FL, FR, RL, RR)
+        self._has_fk = len(spec.leg_triplets) == 4
+        if self._has_fk:
+            self._fk_hip = torch.tensor([t[0] for t in spec.leg_triplets], dtype=torch.long, device=self.dev)
+            self._fk_thigh = torch.tensor([t[1] for t in spec.leg_triplets], dtype=torch.long, device=self.dev)
+            self._fk_calf = torch.tensor([t[2] for t in spec.leg_triplets], dtype=torch.long, device=self.dev)
+            self._hip_off_b = torch.tensor(HIP_OFFSETS_B, dtype=torch.float32, device=self.dev)  # (4, 3)
+            self._leg_side = torch.tensor([1.0, -1.0, 1.0, -1.0], dtype=torch.float32, device=self.dev)
 
         self.default_q = default_q.to(device=self.dev, dtype=torch.float32)
         self.default_q_leg = self.default_q[self.leg_idx_t]
@@ -173,13 +214,23 @@ class MDP:
         noise[self.nq + self.nd + 3 : self.nq + self.nd + 6] = 0.03
         # a_prev has zero noise
         self.obs_noise = noise
-        self.max_step_reward = MAX_STEP_REWARD
+        self.scan_noise = 0.005
+
+        c = self.cfg
+        self.max_step_reward = float(
+            (c.w_track_lin + c.w_track_ang + c.w_height + c.w_orient + c.w_smooth_acc_exp) * self.dt
+        )
 
         if spec.q_lo is not None and spec.q_hi is not None:
             self.q_lo_t = spec.q_lo.to(self.dev)[self.q_idx_t]
             self.q_hi_t = spec.q_hi.to(self.dev)[self.q_idx_t]
+            mid = 0.5 * (self.q_lo_t + self.q_hi_t)
+            half = 0.5 * (self.q_hi_t - self.q_lo_t) * float(c.soft_limit_factor)
+            self.q_soft_lo_t = mid - half
+            self.q_soft_hi_t = mid + half
         else:
             self.q_lo_t = self.q_hi_t = None
+            self.q_soft_lo_t = self.q_soft_hi_t = None
 
         if qd_limit is not None:
             qd_limit = qd_limit.to(self.dev) if torch.is_tensor(qd_limit) else torch.tensor(qd_limit, device=self.dev)
@@ -199,7 +250,7 @@ class MDP:
 
     @property
     def inv_dim(self) -> int:
-        # z(1) + rot6d(6) + v_b(3) + w_b(3) + q_leg(12) + qd_all(16) = 41
+        # z_rel(1) + rot6d(6) + v_b(3) + w_b(3) + q_leg(12) + qd_all(16) = 41
         return 13 + self.nq + self.nd
 
     @property
@@ -229,7 +280,12 @@ class MDP:
     def sanitize(self, S):
         """Clamp imagined states into a physically valid box to prevent rollout divergence."""
         p, R, v, w, q, qd = S
-        p = torch.stack((p[..., 0], p[..., 1], p[..., 2].clamp(0.05, 1.5)), dim=-1)
+        if self.terrain is not None:
+            h_g = self.terrain.height(p[..., :2])
+            z = h_g + (p[..., 2] - h_g).clamp(0.05, 1.5)
+        else:
+            z = p[..., 2].clamp(0.05, 1.5)
+        p = torch.stack((p[..., 0], p[..., 1], z), dim=-1)
         v = v.clamp(-12.0, 12.0)
         w = w.clamp(-25.0, 25.0)
         if self.q_lo_t is not None and self.q_hi_t is not None:
@@ -249,8 +305,40 @@ class MDP:
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
         return o + (2.0 * torch.rand_like(o) - 1.0) * self.obs_noise
 
+    def add_scan_noise(self, scan: torch.Tensor) -> torch.Tensor:
+        return scan + (2.0 * torch.rand_like(scan) - 1.0) * self.scan_noise
+
     def back_accel(self, S0, S1) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return compute_back_acceleration(S0, S1, self.r_back_b, dt=self.dt)
+
+    def wheel_geometry(self, p: torch.Tensor, R: torch.Tensor, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact differentiable 4-wheel centers in world frame (..., 4, 3) and vertical half-extents (..., 4).
+
+        Uses official Unitree Go2-W URDF link lengths (thigh=0.213, calf=0.2264, wheel R=0.086, w/2=0.026).
+        """
+        hip = q[..., self._fk_hip]      # (..., 4)
+        thigh = q[..., self._fk_thigh]  # (..., 4)
+        calf = q[..., self._fk_calf]    # (..., 4)
+
+        x_h = -THIGH_LENGTH * torch.sin(thigh) - CALF_LENGTH * torch.sin(thigh + calf)
+        z_h = -THIGH_LENGTH * torch.cos(thigh) - CALF_LENGTH * torch.cos(thigh + calf)
+        y_h = self._leg_side * (THIGH_Y_OFFSET + WHEEL_Y_EXTRA)
+
+        ch, sh = torch.cos(hip), torch.sin(hip)
+        p_b = torch.stack(
+            (
+                x_h + self._hip_off_b[:, 0],
+                y_h * ch - z_h * sh + self._hip_off_b[:, 1],
+                y_h * sh + z_h * ch + self._hip_off_b[:, 2],
+            ),
+            dim=-1,
+        )  # (..., 4, 3)
+
+        p_w = p.unsqueeze(-2) + torch.einsum("...ij,...kj->...ki", R, p_b)
+        # Wheel axle in body frame is (0, cos(hip), sin(hip)); vertical world component is R[..., 2, 1]*ch + R[..., 2, 2]*sh
+        axle_z = R[..., 2, 1].unsqueeze(-1) * ch + R[..., 2, 2].unsqueeze(-1) * sh
+        radius_z = WHEEL_RADIUS * torch.sqrt((1.0 - axle_z * axle_z).clamp_min(1e-6)) + WHEEL_HALF_WIDTH * axle_z.abs()
+        return p_w, radius_z
 
     def reward(
         self,
@@ -262,7 +350,7 @@ class MDP:
         a_back_prev: torch.Tensor | None = None,
         terms: bool = False,
     ):
-        """Analytic differentiable reward combining command tracking and back-center smoothness."""
+        """Analytic differentiable reward combining command tracking, active suspension, and anti-splay."""
         c = self.cfg
         p, R, v, w, q, qd = S1
         cmd = self.cmd.cmd_at(f1)
@@ -283,10 +371,14 @@ class MDP:
         g_b = -R[..., 2, :]
         g_xy_sq = g_b[..., 0] ** 2 + g_b[..., 1] ** 2
 
+        # Active suspension height target: track low-pass smoothed terrain mean + h_cmd
+        # so 12 legs actively absorb bumps and waves instead of bobbing with the ground!
+        h_smooth = self.terrain.smooth_height(p[..., :2]) if self.terrain is not None else 0.0
+
         e_vx = torch.clamp(vx_cmd - v_fwd, -c.lin_err_clip, c.lin_err_clip)
         e_vy = torch.clamp(vy_cmd - v_lat, -c.lin_err_clip, c.lin_err_clip)
         e_wz = torch.clamp(wz_cmd - w_b[..., 2], -c.ang_err_clip, c.ang_err_clip)
-        e_h = torch.clamp(h_cmd - p[..., 2], -c.height_err_clip, c.height_err_clip)
+        e_h = torch.clamp((h_smooth + h_cmd) - p[..., 2], -c.height_err_clip, c.height_err_clip)
 
         # --- Tracking rewards ---
         r_track_lin = c.w_track_lin * torch.exp(-(e_vx**2 + 0.5 * e_vy**2) / c.sigma_lin)
@@ -322,22 +414,83 @@ class MDP:
             jerk_h = torch.zeros_like(a_back_h)
             r_jerk = torch.zeros_like(v_fwd)
 
-        # --- Regularization & analytic actuator effort ---
+        # --- Regularization, anti-splay posture & wheel-local rolling rewards (V2.1) ---
         r_vz = c.w_lin_vel_z * (v_b[..., 2] ** 2)
         r_wxy = c.w_ang_vel_xy * (w_b[..., 0] ** 2 + w_b[..., 1] ** 2)
-        r_leg_pos = c.w_leg_pos * ((q - self.default_q_leg) ** 2).sum(-1)
 
         nl = self.spec.nl
         a_leg, a_wheel = a[..., :nl], a[..., nl:]
         qd_leg, qd_wheel = qd[..., :nl], qd[..., nl:]
 
+        leg_dev = q - self.default_q_leg
+        hip_dev = leg_dev[..., self.hip_loc_t]
+        flex_dev = leg_dev[..., self.flex_loc_t]
+        qd_hip = qd_leg[..., self.hip_loc_t]
+
+        # Hip abduction stays strongly constrained everywhere (eliminates unnatural sideways splay)
+        r_hip_pos = c.w_hip_pos * (hip_dev**2).sum(-1)
+        r_hip_vel = c.w_hip_vel * (qd_hip**2).sum(-1)
+
+        # Wheel-local terrain relief, unnecessary wheel-lift suppression & adaptive thigh/calf posture
+        if self._has_fk and (c.w_wheel_lift != 0.0 or c.w_rolling_leg_motion != 0.0 or self.terrain is not None):
+            wheel_p_w, wheel_rz = self.wheel_geometry(p, R, q)  # (..., 4, 3), (..., 4)
+            if self.terrain is not None:
+                # Use full robot-scale relief scan (1.25m x 0.72m, like go2w-supermimic) so sine-wave crests
+                # are never misclassified as flat ground!
+                full_rel = self.terrain.relief(p, R)  # (..., 35)
+                body_relief = full_rel.amax(dim=-1) - full_rel.amin(dim=-1)  # (...,)
+                wheel_hg = self.terrain.height(wheel_p_w[..., :2])  # (..., 4)
+            else:
+                body_relief = torch.zeros_like(v_fwd)
+                wheel_hg = torch.zeros_like(wheel_rz)
+
+            # Relax thigh/calf posture penalty when terrain under robot is rough (like go2w-supermimic)
+            flex_mult = 1.0 - 0.75 * (body_relief / 0.05).clamp(0.0, 1.0)
+            r_leg_pos = c.w_leg_pos * flex_mult * (flex_dev**2).sum(-1)
+
+            # Terrain-gated rolling preference: ONLY on genuinely flat patches (<2 cm relief) during straight motion,
+            # discourage unnecessary wheel lift (>10 mm) and leg jitter; completely off over waves & bumps!
+            flat_gate = (1.0 - (body_relief - 0.015) / 0.025).clamp(0.0, 1.0)  # (...,)
+            straight_gate = torch.exp(-((vy_cmd / 0.25) ** 2) - (wz_cmd**2))  # (...,)
+            gate = flat_gate * straight_gate  # (...,)
+
+            clearance = wheel_p_w[..., 2] - wheel_rz - wheel_hg  # (..., 4)
+            lift_excess = ((clearance - 0.010).clamp_min(0.0) / 0.05) ** 2
+            r_wheel_lift = c.w_wheel_lift * gate * lift_excess.sum(-1)
+
+            tilt_relax = ((torch.sqrt(g_xy_sq + 1e-12) - 0.08) / 0.22).clamp(0.0, 1.0)
+            r_rolling_motion = c.w_rolling_leg_motion * gate * (qd_leg**2).mean(-1) * (1.0 - 0.8 * tilt_relax)
+            wheel_lift_mean = clearance.clamp_min(0.0).mean(-1).detach()
+        else:
+            r_leg_pos = c.w_leg_pos * (flex_dev**2).sum(-1)
+            r_wheel_lift = torch.zeros_like(v_fwd)
+            r_rolling_motion = torch.zeros_like(v_fwd)
+            wheel_lift_mean = torch.zeros_like(v_fwd)
+
+        # Soft joint position limits (0.9x URDF limits, from go2w-supermimic)
+        if self.q_soft_lo_t is not None and self.q_soft_hi_t is not None and c.w_dof_limits != 0.0:
+            lim_viol = (self.q_soft_lo_t - q).clamp_min(0.0) + (q - self.q_soft_hi_t).clamp_min(0.0)
+            r_dof_limits = c.w_dof_limits * lim_viol.sum(-1)
+        else:
+            r_dof_limits = torch.zeros_like(v_fwd)
+
+        # Standstill braking penalty at zero command (from go2w-supermimic)
+        if c.w_standstill != 0.0:
+            standing = ((vx_cmd**2 + vy_cmd**2 + wz_cmd**2) < 1e-4).to(v_fwd.dtype)
+            still_cost = (v_b**2).sum(-1) + (w_b**2).sum(-1) + 0.01 * (qd_wheel**2).sum(-1)
+            r_standstill = c.w_standstill * standing * still_cost.clamp(max=10.0)
+        else:
+            r_standstill = torch.zeros_like(v_fwd)
+
         r_lvel = c.w_leg_vel * (qd_leg**2).sum(-1)
         r_wvel = c.w_wheel_vel * (qd_wheel**2).sum(-1)
         r_rate = c.w_action_rate * ((a - a_prev) ** 2).sum(-1)
 
+        # Per-joint analytic torque surrogate aligned with official URDF actuators
         q_leg_tgt = self.default_q_leg + self.leg_scales_t * a_leg
         v_wheel_tgt = torch.clamp(ACTION_SCALE_WHEEL * a_wheel, -WHEEL_VEL_LIMIT, WHEEL_VEL_LIMIT)
-        tau_leg = torch.clamp(KP_LEG * (q_leg_tgt - q) - KD_LEG * qd_leg, -EFFORT_LIMIT_LEG, EFFORT_LIMIT_LEG)
+        tau_leg_raw = self.leg_kp_t * (q_leg_tgt - q) - self.leg_kd_t * qd_leg
+        tau_leg = torch.maximum(torch.minimum(tau_leg_raw, self.leg_effort_t), -self.leg_effort_t)
         tau_wheel = torch.clamp(KD_WHEEL * (v_wheel_tgt - qd_wheel), -EFFORT_LIMIT_WHEEL, EFFORT_LIMIT_WHEEL)
         r_torque = c.w_joint_torque * (tau_leg**2).sum(-1)
         r_wpower = c.w_wheel_power * torch.clamp(tau_wheel * qd_wheel, min=0.0).sum(-1)
@@ -349,8 +502,9 @@ class MDP:
             r_track_lin + r_track_lin_sq + r_track_ang + r_track_ang_sq
             + r_height + r_height_sq + r_orient + r_orient_sq
             + r_smooth_acc + r_acc_z + r_acc_xy + r_ang_acc_xy + r_jerk
-            + r_vz + r_wxy + r_leg_pos + r_lvel + r_wvel + r_rate
-            + r_torque + r_wpower + r_term
+            + r_vz + r_wxy + r_leg_pos + r_hip_pos + r_hip_vel
+            + r_wheel_lift + r_rolling_motion + r_dof_limits + r_standstill
+            + r_lvel + r_wvel + r_rate + r_torque + r_wpower + r_term
         ) * self.dt
 
         if not terms:
@@ -366,6 +520,8 @@ class MDP:
             "acc_xy": r_acc_xy * self.dt,
             "ang_acc_xy": r_ang_acc_xy * self.dt,
             "jerk": r_jerk * self.dt,
+            "hip_pos": r_hip_pos * self.dt,
+            "wheel_lift_pen": r_wheel_lift * self.dt,
             "e_vx": e_vx.detach().abs(),
             "e_wz": e_wz.detach().abs(),
             "e_h": e_h.detach().abs(),
@@ -373,12 +529,17 @@ class MDP:
             "a_back_z_abs": a_back_h[..., 2].detach().abs(),
             "a_back_err_norm": torch.stack((a_err_x, a_err_y, a_z), -1).detach().norm(dim=-1),
             "jerk_norm": jerk_h.detach().norm(dim=-1),
+            "leg_dev_rms": torch.sqrt((leg_dev**2).mean(-1)).detach(),
+            "hip_dev_rms": torch.sqrt((hip_dev**2).mean(-1)).detach(),
+            "hip_dev_max": hip_dev.abs().amax(dim=-1).detach(),
+            "wheel_lift_m": wheel_lift_mean,
             "terminated": term.detach(),
         }
 
     def termination(self, S) -> torch.Tensor:
         p, R, v, _, q, qd = S
-        too_low = p[..., 2] < self.cfg.term_height
+        z_rel = p[..., 2] - self.terrain.height(p[..., :2]) if self.terrain is not None else p[..., 2]
+        too_low = z_rel < self.cfg.term_height
         tilted = R[..., 2, 2] < self.cfg.term_tilt_cos
         fast = v.norm(dim=-1) > self.cfg.term_speed
         bad = ~torch.isfinite(q).all(-1) | ~torch.isfinite(qd).all(-1) | ~torch.isfinite(p).all(-1)
@@ -386,18 +547,32 @@ class MDP:
 
     def soft_termination(self, S, tz: float = 0.015, tt: float = 0.025) -> torch.Tensor:
         p, R = S[0], S[1]
-        low = torch.sigmoid((self.cfg.term_height - p[..., 2]) / tz)
+        z_rel = p[..., 2] - self.terrain.height(p[..., :2]) if self.terrain is not None else p[..., 2]
+        low = torch.sigmoid((self.cfg.term_height - z_rel) / tz)
         tilt = torch.sigmoid((self.cfg.term_tilt_cos - R[..., 2, 2]) / tt)
         return 1.0 - (1.0 - low) * (1.0 - tilt)
 
-    def critic_features(self, S, f: torch.Tensor, xi_n: torch.Tensor, a_back_h: torch.Tensor) -> torch.Tensor:
+    def critic_features(
+        self,
+        S,
+        f: torch.Tensor,
+        xi_n: torch.Tensor,
+        a_back_h: torch.Tensor,
+        h_ground: torch.Tensor | None = None,
+        h_smooth: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         p, R, v, w, _, _ = S
+        if h_ground is None and self.terrain is not None:
+            h_ground = self.terrain.height(p[..., :2])
+        if h_smooth is None and self.terrain is not None:
+            h_smooth = self.terrain.smooth_height(p[..., :2])
         cmd = self.cmd.cmd_at(f)
         Rt = R.transpose(-1, -2)
         v_b = (Rt @ v.unsqueeze(-1)).squeeze(-1)
         w_b = (Rt @ w.unsqueeze(-1)).squeeze(-1)
+        h_ref = (h_smooth + cmd[..., 3]) if h_smooth is not None else cmd[..., 3]
         err = torch.stack(
-            (v_b[..., 0] - cmd[..., 0], v_b[..., 1] - cmd[..., 1], w_b[..., 2] - cmd[..., 2], p[..., 2] - cmd[..., 3]),
+            (v_b[..., 0] - cmd[..., 0], v_b[..., 1] - cmd[..., 1], w_b[..., 2] - cmd[..., 2], p[..., 2] - h_ref),
             dim=-1,
         )
-        return torch.cat((invariant_features(S), err, a_back_h.clamp(-10.0, 10.0), xi_n), dim=-1)
+        return torch.cat((invariant_features(S, h_ground=h_ground), err, a_back_h.clamp(-10.0, 10.0), xi_n), dim=-1)
