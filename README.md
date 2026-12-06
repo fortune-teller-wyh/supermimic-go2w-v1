@@ -61,15 +61,21 @@ Per-scenario breakdown for **V2.1 Scan**:
 | `hip_dev_rms_deg` (°) | — | **`1.66°`** | `2.56°` |
 | Survival Rate | `100%` | **`100%`** | **`100%`** |
 
-### Stage 2 V2.1 Keyframe Snapshots & Metrics
+### Stage 2 V2.1 Keyframe Snapshots, Curves & Logs
 
 | Speed Bumps (`hip_rms = 0.76°`) | Sine Waves (`hip_rms = 0.83°`) | Asymmetric Moguls (`hip_rms = 1.00°`) |
 | :---: | :---: | :---: |
 | ![Speed Bumps](eval_stage2_v21_scan/frames/speed_bumps.jpg) | ![Sine Waves](eval_stage2_v21_scan/frames/sine_waves.jpg) | ![Asym Moguls](eval_stage2_v21_scan/frames/asym_moguls.jpg) |
 
-- Evaluation JSON metrics:
-  - Undulating: [`eval_stage2_v21_scan/eval_metrics.json`](eval_stage2_v21_scan/eval_metrics.json) | [`eval_stage2_v21_blind/eval_metrics.json`](eval_stage2_v21_blind/eval_metrics.json)
+- Evaluation curves & JSON metrics:
+  - V2.1 Scan undulating: [`eval_stage2_v21_scan/eval_curves.png`](eval_stage2_v21_scan/eval_curves.png) | [`eval_stage2_v21_scan/eval_metrics.json`](eval_stage2_v21_scan/eval_metrics.json)
+  - V2.1 Blind undulating: [`eval_stage2_v21_blind/eval_metrics.json`](eval_stage2_v21_blind/eval_metrics.json)
   - Flat regression: [`eval_stage2_v21_scan_flat/eval_metrics.json`](eval_stage2_v21_scan_flat/eval_metrics.json) | [`eval_stage2_v21_blind_flat/eval_metrics.json`](eval_stage2_v21_blind_flat/eval_metrics.json)
+- Training logs & hyperparameters:
+  - V2.1 Scan: [`logs/stage2_v21_scan/train_log.csv`](logs/stage2_v21_scan/train_log.csv) | [`logs/stage2_v21_scan/args.json`](logs/stage2_v21_scan/args.json)
+  - V2.1 Blind: [`logs/stage2_v21_blind/train_log.csv`](logs/stage2_v21_blind/train_log.csv) | [`logs/stage2_v21_blind/args.json`](logs/stage2_v21_blind/args.json)
+
+![SuperMimic Go2-W Stage 2 V2.1 Scan Evaluation Curves](eval_stage2_v21_scan/eval_curves.png)
 
 ---
 
@@ -131,12 +137,14 @@ supermimic_go2w/
 │   ├── export_onnx.py      # Standalone Policy -> ONNX + JSON metadata exporter with ORT parity check
 │   ├── run_stage2_v21.sh   # End-to-end Stage 2 V2.1 Scan + Blind training/eval/ONNX script
 │   └── isaac-vkclamp/      # Vulkan implicit layer fixing Isaac Sim 5.1 headless RTX on Driver 595+
-├── eval_stage2_v21_scan/       # Stage 2 V2.1 Scan undulating metrics & keyframes
+├── eval_stage2_v21_scan/       # Stage 2 V2.1 Scan undulating metrics, curves & keyframes
 ├── eval_stage2_v21_blind/      # Stage 2 V2.1 Blind undulating metrics
 ├── eval_stage2_v21_scan_flat/  # Stage 2 V2.1 Scan flat-ground regression metrics
 ├── eval_stage2_v21_blind_flat/ # Stage 2 V2.1 Blind flat-ground regression metrics
 ├── eval_stage1_v2/             # Stage 1 SuperMimic metrics, plots, and MP4
 ├── eval_baseline_openloop/     # Stage 1 open-loop baseline metrics, plots, and MP4
+├── logs/stage2_v21_scan/       # Stage 2 V2.1 Scan args.json & train_log.csv
+├── logs/stage2_v21_blind/      # Stage 2 V2.1 Blind args.json & train_log.csv
 └── logs/stage1_flat_v2/        # Stage 1 args.json & train_log.csv
 ```
 
