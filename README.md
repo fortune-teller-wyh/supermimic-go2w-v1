@@ -67,13 +67,15 @@ Per-scenario breakdown for **V2.1 Scan**:
 | :---: | :---: | :---: |
 | ![Speed Bumps](eval_stage2_v21_scan/frames/speed_bumps.jpg) | ![Sine Waves](eval_stage2_v21_scan/frames/sine_waves.jpg) | ![Asym Moguls](eval_stage2_v21_scan/frames/asym_moguls.jpg) |
 
-- Evaluation curves & JSON metrics:
-  - V2.1 Scan undulating: [`eval_stage2_v21_scan/eval_curves.png`](eval_stage2_v21_scan/eval_curves.png) | [`eval_stage2_v21_scan/eval_metrics.json`](eval_stage2_v21_scan/eval_metrics.json)
-  - V2.1 Blind undulating: [`eval_stage2_v21_blind/eval_metrics.json`](eval_stage2_v21_blind/eval_metrics.json)
-  - Flat regression: [`eval_stage2_v21_scan_flat/eval_metrics.json`](eval_stage2_v21_scan_flat/eval_metrics.json) | [`eval_stage2_v21_blind_flat/eval_metrics.json`](eval_stage2_v21_blind_flat/eval_metrics.json)
+- Evaluation curves, videos & JSON metrics:
+  - V2.1 Scan undulating: [`eval_stage2_v21_scan/eval_curves.png`](eval_stage2_v21_scan/eval_curves.png) | video: [`eval_stage2_v21_scan/eval_video.mp4`](eval_stage2_v21_scan/eval_video.mp4) | metrics: [`eval_stage2_v21_scan/eval_metrics.json`](eval_stage2_v21_scan/eval_metrics.json)
+  - V2.1 Blind undulating: [`eval_stage2_v21_blind/eval_curves.png`](eval_stage2_v21_blind/eval_curves.png) | video: [`eval_stage2_v21_blind/eval_video.mp4`](eval_stage2_v21_blind/eval_video.mp4) | metrics: [`eval_stage2_v21_blind/eval_metrics.json`](eval_stage2_v21_blind/eval_metrics.json)
+  - V2.1 Scan flat regression: [`eval_stage2_v21_scan_flat/eval_curves.png`](eval_stage2_v21_scan_flat/eval_curves.png) | metrics: [`eval_stage2_v21_scan_flat/eval_metrics.json`](eval_stage2_v21_scan_flat/eval_metrics.json)
+  - V2.1 Blind flat regression: [`eval_stage2_v21_blind_flat/eval_curves.png`](eval_stage2_v21_blind_flat/eval_curves.png) | metrics: [`eval_stage2_v21_blind_flat/eval_metrics.json`](eval_stage2_v21_blind_flat/eval_metrics.json)
 - Training logs & hyperparameters:
   - V2.1 Scan: [`logs/stage2_v21_scan/train_log.csv`](logs/stage2_v21_scan/train_log.csv) | [`logs/stage2_v21_scan/args.json`](logs/stage2_v21_scan/args.json)
   - V2.1 Blind: [`logs/stage2_v21_blind/train_log.csv`](logs/stage2_v21_blind/train_log.csv) | [`logs/stage2_v21_blind/args.json`](logs/stage2_v21_blind/args.json)
+- Stage 2 V2.1 checkpoints & ONNX exports (`stage2_v21_{scan,blind}_ckpt_002500.{pt,onnx,json}`): available in **GitHub Releases (`v0.2.1-stage2`)**.
 
 ![SuperMimic Go2-W Stage 2 V2.1 Scan Evaluation Curves](eval_stage2_v21_scan/eval_curves.png)
 
@@ -137,10 +139,10 @@ supermimic_go2w/
 │   ├── export_onnx.py      # Standalone Policy -> ONNX + JSON metadata exporter with ORT parity check
 │   ├── run_stage2_v21.sh   # End-to-end Stage 2 V2.1 Scan + Blind training/eval/ONNX script
 │   └── isaac-vkclamp/      # Vulkan implicit layer fixing Isaac Sim 5.1 headless RTX on Driver 595+
-├── eval_stage2_v21_scan/       # Stage 2 V2.1 Scan undulating metrics, curves & keyframes
-├── eval_stage2_v21_blind/      # Stage 2 V2.1 Blind undulating metrics
-├── eval_stage2_v21_scan_flat/  # Stage 2 V2.1 Scan flat-ground regression metrics
-├── eval_stage2_v21_blind_flat/ # Stage 2 V2.1 Blind flat-ground regression metrics
+├── eval_stage2_v21_scan/       # Stage 2 V2.1 Scan undulating metrics, curves, keyframes & MP4
+├── eval_stage2_v21_blind/      # Stage 2 V2.1 Blind undulating metrics, curves & MP4
+├── eval_stage2_v21_scan_flat/  # Stage 2 V2.1 Scan flat-ground regression metrics & curves
+├── eval_stage2_v21_blind_flat/ # Stage 2 V2.1 Blind flat-ground regression metrics & curves
 ├── eval_stage1_v2/             # Stage 1 SuperMimic metrics, plots, and MP4
 ├── eval_baseline_openloop/     # Stage 1 open-loop baseline metrics, plots, and MP4
 ├── logs/stage2_v21_scan/       # Stage 2 V2.1 Scan args.json & train_log.csv
