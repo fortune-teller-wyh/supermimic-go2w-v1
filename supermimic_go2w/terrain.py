@@ -180,22 +180,36 @@ class HeightfieldTerrain:
         f2 = np.stack((i00, i11, i01), axis=-1).reshape(-1, 3)
         faces = np.concatenate((f1, f2), axis=0)
 
-        # Height-tinted neutral palette + subtle 1 m grid lines for clear visualization in MP4
+        # Linear-space high-contrast elevation palette + topographic contours + 0.5 m / 1.0 m grid.
+        # Note: Isaac Lab's `create_prim_from_mesh` writes `vertex_colors / 255.0` directly to USD
+        # `primvars:displayColor` (linear RGB), so mid-tones must stay around 0.18-0.26 linear to
+        # avoid white blowout and preserve crisp contrast against the white Go2-W chassis.
         z_scale = max(float(np.abs(self._z_np).max()), 0.05)
         t = np.clip(self._z_np / z_scale, -1.0, 1.0)  # [-1, 1]
-        c_low = np.array([125.0, 152.0, 182.0], dtype=np.float32)
-        c_mid = np.array([186.0, 192.0, 198.0], dtype=np.float32)
-        c_hi = np.array([228.0, 178.0, 122.0], dtype=np.float32)
+        c_low = np.array([18.0, 46.0, 88.0], dtype=np.float32)   # cool steel-blue troughs
+        c_mid = np.array([48.0, 54.0, 62.0], dtype=np.float32)   # matte charcoal-slate flat ground
+        c_hi = np.array([178.0, 80.0, 26.0], dtype=np.float32)   # warm terracotta-amber crests
         rgb = np.where(
             t[..., None] >= 0.0,
             c_mid + t[..., None] * (c_hi - c_mid),
             c_mid + (-t[..., None]) * (c_low - c_mid),
         )
-        # Subtle 1 m grid lines
-        gx_dist = np.abs(xx - np.round(xx))
-        gy_dist = np.abs(yy - np.round(yy))
-        on_grid = (gx_dist < 0.55 * self.res) | (gy_dist < 0.55 * self.res)
-        rgb[on_grid] *= 0.80
+        # Subtle 2 cm elevation contour bands on undulating patches so slopes read clearly in stills
+        contour_step = 0.02
+        z_mod = np.abs(((self._z_np + 0.5 * contour_step) % contour_step) - 0.5 * contour_step)
+        on_contour = (np.abs(self._z_np) > 0.005) & (z_mod < 0.0022)
+        rgb[on_contour] *= 0.72
+        # Crisp 0.5 m minor and 1.0 m major world grid lines
+        minor_half = max(0.55 * self.res, 0.022)
+        major_half = max(0.75 * self.res, 0.032)
+        gx_minor = np.abs((xx * 2.0) - np.round(xx * 2.0)) * 0.5
+        gy_minor = np.abs((yy * 2.0) - np.round(yy * 2.0)) * 0.5
+        on_minor = (gx_minor < minor_half) | (gy_minor < minor_half)
+        gx_major = np.abs(xx - np.round(xx))
+        gy_major = np.abs(yy - np.round(yy))
+        on_major = (gx_major < major_half) | (gy_major < major_half)
+        rgb[on_minor] *= 0.72
+        rgb[on_major] *= 0.45
         rgba = np.concatenate((np.clip(rgb, 0, 255).astype(np.uint8), np.full((self.ny, self.nx, 1), 255, dtype=np.uint8)), axis=-1)
 
         mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
@@ -400,6 +414,99 @@ def build_eval_stage2_terrain(
     )
 
 
+def build_mixed_v22_terrain(
+    device: str = "cpu",
+    scale: float = 1.0,
+    seed: int = 0,
+    size: float = 64.0,
+    res: float = 0.06,
+    sigma_smooth: float = 0.80,
+) -> HeightfieldTerrain:
+    """Richer V2.2 64x64 m C1-blended 4x4 terrain: flat, steeper speed bumps, moguls, waves, rough, and slopes."""
+    rng = np.random.default_rng(seed)
+    half = 0.5 * size
+    n = int(round(size / res)) + 1
+    xs = -half + np.arange(n, dtype=np.float32) * res
+    ys = -half + np.arange(n, dtype=np.float32) * res
+    xx, yy = np.meshgrid(xs, ys, indexing="xy")
+
+    edges = np.linspace(-half, half, 5, dtype=np.float32)
+    wx_list = _tile_weights_1d(xs, edges, blend=1.6)
+    wy_list = _tile_weights_1d(ys, edges, blend=1.6)
+
+    tile_types = [
+        "flat", "waves", "bumps", "moguls",
+        "rough", "slopes", "bumps", "waves",
+        "moguls", "rough", "slopes", "bumps",
+        "waves", "bumps", "rough", "flat",
+    ]
+    rng.shuffle(tile_types)
+
+    z_total = np.zeros((n, n), dtype=np.float32)
+    for idx, ttype in enumerate(tile_types):
+        r, c = divmod(idx, 4)
+        w2d = wy_list[r][:, None] * wx_list[c][None, :]
+        xc = 0.5 * (edges[c] + edges[c + 1])
+        yc = 0.5 * (edges[r] + edges[r + 1])
+        if ttype == "flat":
+            zt = np.zeros((n, n), dtype=np.float32)
+        elif ttype == "waves":
+            amp = float(rng.uniform(0.040, 0.075))
+            lam = float(rng.uniform(1.4, 2.6))
+            ang = float(rng.uniform(0.0, math.pi))
+            proj = xx * math.cos(ang) + yy * math.sin(ang)
+            phase = float(rng.uniform(0.0, 2.0 * math.pi))
+            zt = (amp * np.sin(2.0 * math.pi * proj / lam + phase)).astype(np.float32)
+            if rng.random() < 0.5:
+                proj2 = -xx * math.sin(ang) + yy * math.cos(ang)
+                zt += (0.50 * amp * np.sin(2.0 * math.pi * proj2 / (lam * 0.85) + 0.7)).astype(np.float32)
+        elif ttype == "moguls":
+            amp = float(rng.uniform(0.042, 0.070))
+            lx = float(rng.uniform(1.4, 2.0))
+            ly = float(rng.uniform(0.90, 1.30))
+            ang = float(rng.uniform(0.0, math.pi))
+            u = xx * math.cos(ang) + yy * math.sin(ang)
+            v = -xx * math.sin(ang) + yy * math.cos(ang)
+            zt = (amp * np.sin(2.0 * math.pi * u / lx) * np.cos(2.0 * math.pi * v / ly)).astype(np.float32)
+        elif ttype == "rough":
+            raw = rng.standard_normal((n, n)).astype(np.float32)
+            corr_m = float(rng.uniform(0.40, 0.80))
+            sm = scipy.ndimage.gaussian_filter(raw, sigma=corr_m / res, mode="reflect")
+            std = max(float(sm.std()), 1e-6)
+            target_amp = float(rng.uniform(0.050, 0.085))
+            zt = np.clip((sm / (2.2 * std)) * target_amp, -target_amp * 1.25, target_amp * 1.25).astype(np.float32)
+        elif ttype == "bumps":
+            h_bump = float(rng.uniform(0.045, 0.095))
+            half_w = float(rng.uniform(0.20, 0.38))
+            spacing = float(rng.uniform(1.5, 2.3))
+            ang = float(rng.choice([0.0, 0.5 * math.pi, 0.25 * math.pi, -0.25 * math.pi]))
+            proj = xx * math.cos(ang) + yy * math.sin(ang)
+            centers = np.arange(-size, size + spacing, spacing, dtype=np.float32) + float(rng.uniform(0.0, spacing))
+            zt = _raised_cosine_bumps(proj, centers, height=h_bump, half_width=half_w)
+        elif ttype == "slopes":
+            # Smooth C1 ramp/ridge (~6-11 deg max slope) + mild cross-slope for indoor/outdoor ramps
+            ang = float(rng.uniform(0.0, math.pi))
+            u = (xx - xc) * math.cos(ang) + (yy - yc) * math.sin(ang)
+            v = -(xx - xc) * math.sin(ang) + (yy - yc) * math.cos(ang)
+            amp_h = float(rng.uniform(0.20, 0.34))  # max slope = amp_h * 2*pi/11 ~ 0.11-0.19 rad (6.5-11 deg)
+            zt = (amp_h * np.sin(2.0 * math.pi * u / 11.0) + 0.05 * np.sin(2.0 * math.pi * v / 9.0)).astype(np.float32)
+        else:
+            raise ValueError(f"Unknown tile type: {ttype}")
+
+        z_total += w2d * zt
+
+    z_total *= float(scale)
+    return HeightfieldTerrain(
+        z_total,
+        x_min=-half,
+        y_min=-half,
+        res=res,
+        device=device,
+        sigma_smooth=sigma_smooth,
+        name=f"mixed_v22(s={scale:.2f})",
+    )
+
+
 def build_terrain(
     name: str,
     device: str = "cpu",
@@ -413,6 +520,8 @@ def build_terrain(
         return None
     if key == "mixed":
         return build_mixed_training_terrain(device=device, scale=scale, seed=seed, sigma_smooth=sigma_smooth)
+    if key == "mixed_v22":
+        return build_mixed_v22_terrain(device=device, scale=scale, seed=seed, sigma_smooth=sigma_smooth)
     if key == "eval_stage2":
         return build_eval_stage2_terrain(device=device, scale=scale, sigma_smooth=sigma_smooth)
-    raise ValueError(f"Unknown terrain preset '{name}'. Choose from: flat, mixed, eval_stage2.")
+    raise ValueError(f"Unknown terrain preset '{name}'. Choose from: flat, mixed, mixed_v22, eval_stage2.")

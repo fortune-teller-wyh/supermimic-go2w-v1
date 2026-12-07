@@ -19,11 +19,17 @@ from .mdp import MAX_STEP_REWARD, XI_DIM
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 from .spec import (
     ACTION_SCALE_WHEEL,
+    ARMATURE_CALF,
+    ARMATURE_HIP,
+    ARMATURE_THIGH,
+    ARMATURE_WHEEL,
     DECIMATION,
     EFFORT_LIMIT_CALF,
     EFFORT_LIMIT_HIP,
     EFFORT_LIMIT_THIGH,
     EFFORT_LIMIT_WHEEL,
+    JOINT_FRICTION_LEG,
+    JOINT_FRICTION_WHEEL,
     KD_CALF,
     KD_HIP,
     KD_THIGH,
@@ -55,36 +61,47 @@ def make_material(friction: float = 1.0, combine_mode: str = "max") -> sim_utils
     )
 
 
-def make_sim_cfg(device: str, friction: float = 1.0) -> sim_utils.SimulationCfg:
+def make_sim_cfg(device: str, friction: float = 1.0, combine_mode: str = "max") -> sim_utils.SimulationCfg:
     return sim_utils.SimulationCfg(
         dt=SIM_DT,
         render_interval=DECIMATION,
         device=device,
-        physics_material=make_material(friction),
+        physics_material=make_material(friction, combine_mode=combine_mode),
     )
 
 
-def make_go2w_robot_cfg():
+def make_go2w_robot_cfg(
+    kp_hip: float = KP_HIP,
+    kd_hip: float = KD_HIP,
+    use_armature: bool = True,
+):
     """Unitree Go2-W config using official URDF kinematics/limits + aligned per-joint actuators.
 
     Verified byte-identical in kinematics, inertia, collision geometry, and joint limits to
     https://github.com/unitreerobotics/unitree_ros/tree/master/robots/go2w_description.
-    V2.1 splits hip/thigh/calf actuators: hip uses stiffer lateral PD (KP=50, KD=1.2) to counter
-    wheel-offset gravity sag and prevent splay, thigh/calf keep compliant suspension PD (KP=25, KD=0.5),
-    and calf gets its true official 35.55 Nm effort / 20.07 rad/s velocity limits (vs robot_lab's 23.5 Nm).
+    V2.2 keeps armature=0.0 (matching official robot_lab UNITREE_GO2W_CFG so faceted DAE wheel meshes
+    do not transmit 20-25 Hz impacts into the chassis) with light joint friction (0.01 leg / 0.005 wheel)
+    and firm lateral hip PD (KP=40, KD=1.2) + compliant thigh/calf suspension PD (KP=25, KD=0.5).
     """
     cfg = copy.deepcopy(UNITREE_GO2W_CFG)
     cfg.spawn.activate_contact_sensors = False
     cfg.prim_path = "{ENV_REGEX_NS}/Robot"
+    a_hip = ARMATURE_HIP if use_armature else 0.0
+    a_thigh = ARMATURE_THIGH if use_armature else 0.0
+    a_calf = ARMATURE_CALF if use_armature else 0.0
+    a_wheel = ARMATURE_WHEEL if use_armature else 0.0
+    f_leg = JOINT_FRICTION_LEG if use_armature else 0.0
+    f_wheel = JOINT_FRICTION_WHEEL if use_armature else 0.0
     cfg.actuators = {
         "hip": DCMotorCfg(
             joint_names_expr=[".*_hip_joint"],
             effort_limit=EFFORT_LIMIT_HIP,
             saturation_effort=EFFORT_LIMIT_HIP,
             velocity_limit=VEL_LIMIT_HIP,
-            stiffness=KP_HIP,
-            damping=KD_HIP,
-            friction=0.0,
+            stiffness=float(kp_hip),
+            damping=float(kd_hip),
+            armature=a_hip,
+            friction=f_leg,
         ),
         "thigh": DCMotorCfg(
             joint_names_expr=[".*_thigh_joint"],
@@ -93,7 +110,8 @@ def make_go2w_robot_cfg():
             velocity_limit=VEL_LIMIT_THIGH,
             stiffness=KP_THIGH,
             damping=KD_THIGH,
-            friction=0.0,
+            armature=a_thigh,
+            friction=f_leg,
         ),
         "calf": DCMotorCfg(
             joint_names_expr=[".*_calf_joint"],
@@ -102,7 +120,8 @@ def make_go2w_robot_cfg():
             velocity_limit=VEL_LIMIT_CALF,
             stiffness=KP_CALF,
             damping=KD_CALF,
-            friction=0.0,
+            armature=a_calf,
+            friction=f_leg,
         ),
         "wheels": ImplicitActuatorCfg(
             joint_names_expr=[".*_foot_joint"],
@@ -110,10 +129,42 @@ def make_go2w_robot_cfg():
             velocity_limit_sim=WHEEL_VEL_LIMIT,
             stiffness=0.0,
             damping=KD_WHEEL,
-            friction=0.0,
+            armature=a_wheel,
+            friction=f_wheel,
         ),
     }
     return cfg
+
+
+def _bind_terrain_vertex_color_material(mesh_prim_path: str = "/World/ground/mesh") -> None:
+    """Bind a matte UsdPreviewSurface reading `primvars:displayColor` so RTX renders vertex colors cleanly."""
+    try:
+        import omni.usd
+        from pxr import Sdf, UsdShade
+
+        stage = omni.usd.get_context().get_stage()
+        mesh_prim = stage.GetPrimAtPath(mesh_prim_path)
+        if not mesh_prim.IsValid():
+            return
+        mat_path = "/World/ground/terrainDisplayMat"
+        mat = UsdShade.Material.Define(stage, mat_path)
+        shader = UsdShade.Shader.Define(stage, f"{mat_path}/PreviewSurface")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.88)
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.0)
+        shader.CreateInput("specularColor", Sdf.ValueTypeNames.Color3f).Set((0.06, 0.06, 0.06))
+
+        reader = UsdShade.Shader.Define(stage, f"{mat_path}/DisplayColorReader")
+        reader.CreateIdAttr("UsdPrimvarReader_float3")
+        reader.CreateInput("varname", Sdf.ValueTypeNames.String).Set("displayColor")
+        reader.CreateInput("fallback", Sdf.ValueTypeNames.Float3).Set((0.20, 0.22, 0.25))
+        color_out = reader.CreateOutput("result", Sdf.ValueTypeNames.Float3)
+
+        shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(color_out)
+        mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        UsdShade.MaterialBindingAPI.Apply(mesh_prim).Bind(mat)
+    except Exception as e:  # noqa: BLE001
+        print(f"[env] vertex-color terrain material setup skipped ({e})", flush=True)
 
 
 def make_scene_cfg(
@@ -122,7 +173,19 @@ def make_scene_cfg(
     env_spacing: float = 2.5,
     friction: float = 1.0,
     use_ground_plane: bool = True,
+    friction_combine: str = "max",
 ):
+    # Soft studio slate-blue ambient dome + low-angle cross-lit directional sun (~32 deg elevation)
+    # so white Go2-W chassis and 5 cm terrain undulations both pop with crisp shading and shadows.
+    dome_cfg = AssetBaseCfg(
+        prim_path="/World/light",
+        spawn=sim_utils.DomeLightCfg(intensity=420.0, color=(0.34, 0.42, 0.54)),
+    )
+    sun_cfg = AssetBaseCfg(
+        prim_path="/World/sun",
+        init_state=AssetBaseCfg.InitialStateCfg(rot=(0.844818, -0.125478, 0.468290, 0.226368)),
+        spawn=sim_utils.DistantLightCfg(intensity=2200.0, color=(1.0, 0.96, 0.90), angle=1.5),
+    )
     if use_ground_plane:
         @configclass
         class _Go2WSceneCfg(InteractiveSceneCfg):
@@ -130,21 +193,18 @@ def make_scene_cfg(
                 prim_path="/World/ground",
                 spawn=sim_utils.GroundPlaneCfg(
                     size=(400.0, 400.0),
-                    physics_material=make_material(friction, combine_mode="max"),
+                    color=(0.18, 0.21, 0.25),
+                    physics_material=make_material(friction, combine_mode=friction_combine),
                 ),
             )
-            light = AssetBaseCfg(
-                prim_path="/World/light",
-                spawn=sim_utils.DomeLightCfg(intensity=2500.0, color=(0.92, 0.92, 0.95)),
-            )
+            light = dome_cfg
+            sun = sun_cfg
             robot = robot_cfg
     else:
         @configclass
         class _Go2WSceneCfg(InteractiveSceneCfg):
-            light = AssetBaseCfg(
-                prim_path="/World/light",
-                spawn=sim_utils.DomeLightCfg(intensity=2500.0, color=(0.92, 0.92, 0.95)),
-            )
+            light = dome_cfg
+            sun = sun_cfg
             robot = robot_cfg
 
     kwargs = dict(num_envs=num_envs, env_spacing=env_spacing, replicate_physics=True)
@@ -154,8 +214,18 @@ def make_scene_cfg(
         return _Go2WSceneCfg(**kwargs)
 
 
-def make_world(sim_cfg, num_envs: int, env_spacing: float = 2.5, friction: float = 1.0, terrain=None):
-    robot_cfg = make_go2w_robot_cfg()
+def make_world(
+    sim_cfg,
+    num_envs: int,
+    env_spacing: float = 2.5,
+    friction: float = 1.0,
+    terrain=None,
+    friction_combine: str = "max",
+    kp_hip: float = KP_HIP,
+    kd_hip: float = KD_HIP,
+    use_armature: bool = True,
+):
+    robot_cfg = make_go2w_robot_cfg(kp_hip=kp_hip, kd_hip=kd_hip, use_armature=use_armature)
     sim = SimulationContext(sim_cfg)
     if terrain is not None:
         from isaaclab.terrains.utils import create_prim_from_mesh
@@ -164,8 +234,9 @@ def make_world(sim_cfg, num_envs: int, env_spacing: float = 2.5, friction: float
         create_prim_from_mesh(
             "/World/ground",
             mesh,
-            physics_material=make_material(friction, combine_mode="max"),
+            physics_material=make_material(friction, combine_mode=friction_combine),
         )
+        _bind_terrain_vertex_color_material("/World/ground/mesh")
     scene = InteractiveScene(
         make_scene_cfg(
             num_envs,
@@ -173,6 +244,7 @@ def make_world(sim_cfg, num_envs: int, env_spacing: float = 2.5, friction: float
             env_spacing=env_spacing,
             friction=friction,
             use_ground_plane=(terrain is None),
+            friction_combine=friction_combine,
         )
     )
     sim.reset()
@@ -255,6 +327,17 @@ class Go2WSim:
         z_stand: float = 0.40,
         friction: float = 1.0,
         com_random: tuple[float, float, float] = (0.02, 0.02, 0.02),
+        com_z_range: tuple[float, float] | None = None,
+        friction_range: tuple[float, float] | None = None,
+        mass_range: tuple[float, float] = (0.0, 0.0),
+        delay_substeps_max: int = 0,
+        kp_range: tuple[float, float] = (1.0, 1.0),
+        kd_range: tuple[float, float] = (1.0, 1.0),
+        push_prob: float = 0.0,
+        push_vel: float = 0.35,
+        q_bias_max: float = 0.0,
+        g_bias_max: float = 0.0,
+        w_bias_max: float = 0.0,
         terrain=None,
         verbose: bool = True,
     ):
@@ -273,6 +356,12 @@ class Go2WSim:
         self.reset_noise = bool(reset_noise and not eval_mode)
         self.z_stand = float(z_stand)
         self.render_physics = False
+        self.delay_substeps_max = 0 if self.eval_mode else int(max(0, min(delay_substeps_max, DECIMATION)))
+        self.push_prob = 0.0 if self.eval_mode else float(push_prob)
+        self.push_vel = float(push_vel)
+        self.q_bias_max = 0.0 if self.eval_mode else float(q_bias_max)
+        self.g_bias_max = 0.0 if self.eval_mode else float(g_bias_max)
+        self.w_bias_max = 0.0 if self.eval_mode else float(w_bias_max)
         dev = self.device
 
         if list(robot.joint_names) != list(spec.joint_names):
@@ -291,16 +380,37 @@ class Go2WSim:
         self.leg_scales = torch.tensor(spec.leg_action_scales, dtype=torch.float32, device=dev)
         self.nl = len(self.leg_ids)
 
-        # Context xi = [friction(1), com_offset(3)]
-        self.xi = torch.zeros(self.N, XI_DIM, device=dev)
+        # Context xi = [friction(1), com_offset(3), mass_delta(1), delay_frac(1), kp_scale(1), kd_scale(1)]
+        xi_dim = int(getattr(mdp, "xi_dim", XI_DIM))
+        self.xi = torch.zeros(self.N, xi_dim, device=dev)
         self.xi[:, 0] = float(friction)
+        if xi_dim >= 8:
+            self.xi[:, 6] = 1.0
+            self.xi[:, 7] = 1.0
+
+        self.delay_substeps = torch.zeros(self.N, dtype=torch.long, device=dev)
+        self.q_bias = torch.zeros(self.N, spec.nq, device=dev)
+        self.g_bias = torch.zeros(self.N, 3, device=dev)
+        self.w_bias = torch.zeros(self.N, 3, device=dev)
+
         self._com_ok = False
-        self._setup_com((0.0, 0.0, 0.0) if eval_mode else com_random)
+        self._mu_ok = False
+        self._mass_ok = False
+        self._gain_ok = False
+        if not self.eval_mode:
+            self._setup_com(com_random, com_z_range=com_z_range)
+            if friction_range is not None and friction_range[1] > friction_range[0]:
+                self._setup_friction(friction_range)
+            if mass_range[1] > mass_range[0]:
+                self._setup_mass(mass_range)
+            if (kp_range[1] > kp_range[0]) or (kd_range[1] > kd_range[0]):
+                self._setup_gains(kp_range, kd_range)
 
         # Episode & adaptive sampling bookkeeping
         self.f = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_step = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.a_prev = torch.zeros(self.N, spec.na, device=dev)
+        self.a_prev2 = torch.zeros(self.N, spec.na, device=dev)
         self.a_back_prev = torch.zeros(self.N, 3, device=dev)
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
@@ -315,14 +425,23 @@ class Go2WSim:
         self.reset(torch.arange(self.N, device=dev))
         if verbose:
             t_str = self.terrain.name if self.terrain is not None else "flat"
+            dr_str = (
+                f"com={'on' if self._com_ok else 'off'} mu={'on' if self._mu_ok else 'off'} "
+                f"mass={'on' if self._mass_ok else 'off'} gain={'on' if self._gain_ok else 'off'} "
+                f"delay=0..{self.delay_substeps_max}sub push={self.push_prob:.4f}"
+            )
             print(
                 f"[env] Go2WSim N={self.N} z_stand={self.z_stand:.4f} m terrain={t_str} "
-                f"na={spec.na} nq={spec.nq} nd={spec.nd} com_rand={'on' if self._com_ok else 'off'}",
+                f"na={spec.na} nq={spec.nq} nd={spec.nd} xi={xi_dim} | DR: {dr_str}",
                 flush=True,
             )
 
-    def _setup_com(self, rng: tuple[float, float, float]) -> None:
-        if max(rng) <= 0.0:
+    def _setup_com(
+        self,
+        rng: tuple[float, float, float],
+        com_z_range: tuple[float, float] | None = None,
+    ) -> None:
+        if max(rng) <= 0.0 and (com_z_range is None or com_z_range[0] == com_z_range[1] == 0.0):
             return
         dev = self.device
         try:
@@ -330,16 +449,16 @@ class Go2WSim:
             if not base_ids:
                 return
             base_id = int(base_ids[0])
+            z_lo, z_hi = com_z_range if com_z_range is not None else (-rng[2], rng[2])
             gain = torch.stack(
                 (
                     torch.empty(self.N, device=dev).uniform_(-rng[0], rng[0]),
                     torch.empty(self.N, device=dev).uniform_(-rng[1], rng[1]),
-                    torch.empty(self.N, device=dev).uniform_(-rng[2], rng[2]),
+                    torch.empty(self.N, device=dev).uniform_(z_lo, z_hi),
                 ),
                 dim=-1,
             )
             coms = self.robot.root_physx_view.get_coms().clone()
-            # PhysX view returns CPU tensor in some Isaac Lab versions
             coms[:, base_id, :3] += gain.to(coms.device)
             all_ids = torch.arange(self.N, dtype=torch.int32, device=coms.device)
             self.robot.root_physx_view.set_coms(coms, all_ids)
@@ -347,6 +466,71 @@ class Go2WSim:
             self._com_ok = True
         except Exception as e:  # noqa: BLE001
             print(f"[env] CoM randomization unavailable ({e}); xi com set to 0", flush=True)
+
+    def _setup_friction(self, mu_range: tuple[float, float]) -> None:
+        dev = self.device
+        try:
+            mats = self.robot.root_physx_view.get_material_properties().clone()
+            mu = torch.empty(self.N, device=dev).uniform_(float(mu_range[0]), float(mu_range[1]))
+            mu_m = mu.to(mats.device).unsqueeze(-1)
+            mats[..., 0] = mu_m
+            mats[..., 1] = mu_m
+            all_ids = torch.arange(self.N, dtype=torch.int32, device=mats.device)
+            self.robot.root_physx_view.set_material_properties(mats, all_ids)
+            self.xi[:, 0] = mu
+            self._mu_ok = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[env] Friction randomization unavailable ({e})", flush=True)
+
+    def _setup_mass(self, mass_range: tuple[float, float]) -> None:
+        dev = self.device
+        try:
+            base_ids, _ = self.robot.find_bodies("base")
+            if not base_ids:
+                return
+            base_id = int(base_ids[0])
+            masses = self.robot.root_physx_view.get_masses().clone()
+            dm = torch.empty(self.N, device=dev).uniform_(float(mass_range[0]), float(mass_range[1]))
+            old_m = masses[:, base_id].clone().clamp_min(1.0)
+            new_m = (old_m + dm.to(masses.device)).clamp_min(2.0)
+            masses[:, base_id] = new_m
+            all_ids = torch.arange(self.N, dtype=torch.int32, device=masses.device)
+            self.robot.root_physx_view.set_masses(masses, all_ids)
+            try:
+                inertias = self.robot.root_physx_view.get_inertias().clone()
+                ratio = (new_m / old_m).to(inertias.device)
+                inertias[:, base_id] *= ratio.view(-1, *([1] * (inertias.ndim - 2)))
+                self.robot.root_physx_view.set_inertias(inertias, all_ids)
+            except Exception:  # noqa: BLE001
+                pass
+            if self.xi.shape[-1] >= 5:
+                self.xi[:, 4] = (new_m - old_m).to(dev)
+            self._mass_ok = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[env] Mass randomization unavailable ({e})", flush=True)
+
+    def _setup_gains(self, kp_range: tuple[float, float], kd_range: tuple[float, float]) -> None:
+        dev = self.device
+        try:
+            kp_s = torch.empty(self.N, device=dev).uniform_(float(kp_range[0]), float(kp_range[1]))
+            kd_s = torch.empty(self.N, device=dev).uniform_(float(kd_range[0]), float(kd_range[1]))
+            for name in ("hip", "thigh", "calf"):
+                act = self.robot.actuators.get(name) if hasattr(self.robot, "actuators") else None
+                if act is None:
+                    continue
+                if torch.is_tensor(act.stiffness):
+                    act.stiffness = act.stiffness * kp_s.to(act.stiffness.device).unsqueeze(-1)
+                if torch.is_tensor(act.damping):
+                    act.damping = act.damping * kd_s.to(act.damping.device).unsqueeze(-1)
+            if hasattr(self.robot, "write_joint_damping_to_sim"):
+                kd_w = (KD_WHEEL * kd_s).unsqueeze(-1).expand(self.N, len(self.wheel_ids))
+                self.robot.write_joint_damping_to_sim(kd_w, joint_ids=self.wheel_ids)
+            if self.xi.shape[-1] >= 8:
+                self.xi[:, 6] = kp_s
+                self.xi[:, 7] = kd_s
+            self._gain_ok = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[env] Actuator gain randomization unavailable ({e})", flush=True)
 
     def _root_pose(self, d):
         for name in ("root_link_pose_w", "root_pose_w"):
@@ -466,12 +650,38 @@ class Go2WSim:
         self.f[env_ids] = frames
         self.ep_step[env_ids] = 0
         self.a_prev[env_ids] = 0.0
+        self.a_prev2[env_ids] = 0.0
         self.a_back_prev[env_ids] = 0.0
         self.start_bin[env_ids] = bins
         self.ep_disc_ret[env_ids] = 0.0
         self.ep_ret[env_ids] = 0.0
         self.done_eval[env_ids] = False
         self.failed_eval[env_ids] = False
+
+        # Re-randomize per-episode control latency (0..delay_substeps_max) and sensor zero-biases
+        if self.delay_substeps_max > 0:
+            d_sub = torch.randint(0, self.delay_substeps_max + 1, (n,), device=dev)
+            self.delay_substeps[env_ids] = d_sub
+            if self.xi.shape[-1] >= 6:
+                self.xi[env_ids, 5] = d_sub.float() / float(DECIMATION)
+        else:
+            self.delay_substeps[env_ids] = 0
+            if self.xi.shape[-1] >= 6:
+                self.xi[env_ids, 5] = 0.0
+
+        if self.q_bias_max > 0.0:
+            self.q_bias[env_ids] = torch.empty(n, self.spec.nq, device=dev).uniform_(-self.q_bias_max, self.q_bias_max)
+        else:
+            self.q_bias[env_ids] = 0.0
+        if self.g_bias_max > 0.0:
+            self.g_bias[env_ids, :2] = torch.empty(n, 2, device=dev).uniform_(-self.g_bias_max, self.g_bias_max)
+            self.g_bias[env_ids, 2] = 0.0
+        else:
+            self.g_bias[env_ids] = 0.0
+        if self.w_bias_max > 0.0:
+            self.w_bias[env_ids] = torch.empty(n, 3, device=dev).uniform_(-self.w_bias_max, self.w_bias_max)
+        else:
+            self.w_bias[env_ids] = 0.0
 
     def apply_action(self, a: torch.Tensor) -> None:
         clip = float(self.spec.action_clip)
@@ -481,11 +691,16 @@ class Go2WSim:
         self.robot.set_joint_position_target(q_leg, joint_ids=self.leg_ids)
         self.robot.set_joint_velocity_target(v_wheel, joint_ids=self.wheel_ids)
 
-    def physics(self, a: torch.Tensor) -> None:
+    def physics(self, a: torch.Tensor, a_prev: torch.Tensor | None = None) -> None:
         # DCMotorCfg (legs) is an explicit actuator in Isaac Lab: write_data_to_sim() and
         # scene.update(SIM_DT) MUST run every physics substep (200 Hz) to compute accurate PD torque.
-        for _ in range(DECIMATION):
-            self.apply_action(a)
+        use_delay = (a_prev is not None) and (self.delay_substeps_max > 0)
+        for sub in range(DECIMATION):
+            if use_delay:
+                a_eff = torch.where((sub < self.delay_substeps).unsqueeze(-1), a_prev, a)
+            else:
+                a_eff = a
+            self.apply_action(a_eff)
             self.scene.write_data_to_sim()
             self.sim.step(render=self.render_physics)
             self.scene.update(SIM_DT)
@@ -497,16 +712,31 @@ class Go2WSim:
         f = self.f.clone()
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
+        a_prev2 = self.a_prev2.clone()
         a_back_prev = self.a_back_prev.clone()
         ep_step = self.ep_step.clone()
 
-        self.physics(a)
+        # Occasional random planar push disturbance (masked out of WM windows via `done | pushed`)
+        pushed = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        if (not self.eval_mode) and self.push_prob > 0.0:
+            cand = (ep_step > 15) & (torch.rand(self.N, device=self.device) < self.push_prob)
+            p_ids = cand.nonzero(as_tuple=False).squeeze(-1)
+            if len(p_ids) > 0:
+                vel = self._root_vel(self.robot.data)[p_ids].clone()
+                vel[:, 0] += torch.empty(len(p_ids), device=self.device).uniform_(-self.push_vel, self.push_vel)
+                vel[:, 1] += torch.empty(len(p_ids), device=self.device).uniform_(-self.push_vel, self.push_vel)
+                self.robot.write_root_link_velocity_to_sim(vel, env_ids=p_ids)
+                pushed[p_ids] = True
+
+        self.physics(a, a_prev=a_prev)
 
         S1 = self.state()
         clip_end = self.cmd.clip_end[self.cmd.clip_id[f]]
         f1_raw = f + 1
         f1 = torch.minimum(f1_raw, clip_end)
-        r, a_back_h, terms = self.mdp.reward(S0, S1, f1, a, a_prev, a_back_prev=a_back_prev, terms=True)
+        r, a_back_h, terms = self.mdp.reward(
+            S0, S1, f1, a, a_prev, a_back_prev=a_back_prev, a_prev2=a_prev2, terms=True
+        )
         term = self.mdp.termination(S1)
         timeout = (f1_raw >= clip_end) | (ep_step + 1 >= self.max_episode_steps)
         if self.terrain is not None and not self.eval_mode:
@@ -518,12 +748,14 @@ class Go2WSim:
             "s1": self.mdp.flatten_state(S1),
             "a": a.clone(),
             "a_prev": a_prev,
+            "a_prev2": a_prev2,
             "a_back": a_back_h.detach().clone(),
             "xi": xi,
             "f": f,
             "r": r,
             "term": term,
             "done": done,
+            "pushed": pushed,
             "ep_step": ep_step,
             "terms": terms,
         }
@@ -532,6 +764,7 @@ class Go2WSim:
         self.ep_ret += r
         self.f = f1
         self.ep_step = ep_step + 1
+        self.a_prev2 = a_prev
         self.a_prev = a.clone()
         self.a_back_prev = a_back_h.detach().clone()
 

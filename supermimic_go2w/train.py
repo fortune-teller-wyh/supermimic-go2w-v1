@@ -26,9 +26,9 @@ if REPO not in sys.path:
 
 from isaaclab.app import AppLauncher  # noqa: E402
 
-parser = argparse.ArgumentParser(description="SuperMimic training for Unitree Go2-W (V2.1)")
-parser.add_argument("--num_envs", type=int, default=512)
-parser.add_argument("--iterations", type=int, default=4000)
+parser = argparse.ArgumentParser(description="SuperMimic training for Unitree Go2-W (V2.2 Smooth & Sim2Real)")
+parser.add_argument("--num_envs", type=int, default=1024)
+parser.add_argument("--iterations", type=int, default=7000)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.5, help="Updates per vectorized sim step (0.5 -> 2 sim steps/iter)")
 parser.add_argument("--horizon", type=int, default=16, help="Imagined BPTT rollout horizon H")
@@ -43,7 +43,7 @@ parser.add_argument("--wm_archive_frac", type=float, default=0.15, help="Rare-ev
 parser.add_argument("--archive_size", type=int, default=50_000)
 parser.add_argument("--pi_batch", type=int, default=2048)
 parser.add_argument("--lr", type=float, default=2e-4)
-parser.add_argument("--lr_decay_iters", type=int, default=4000)
+parser.add_argument("--lr_decay_iters", type=int, default=7000)
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
 parser.add_argument("--action_noise", type=float, default=0.10)
@@ -60,9 +60,22 @@ parser.add_argument("--ckpt_every", type=int, default=500)
 parser.add_argument("--last_every", type=int, default=200)
 parser.add_argument("--log_every", type=int, default=50)
 parser.add_argument("--max_episode_steps", type=int, default=500)
-parser.add_argument("--env_spacing", type=float, default=2.5)
+parser.add_argument("--env_spacing", type=float, default=1.5)
 parser.add_argument("--friction", type=float, default=1.0)
-parser.add_argument("--com_random", type=float, nargs=3, default=(0.02, 0.02, 0.02))
+parser.add_argument("--com_random", type=float, nargs=3, default=(0.035, 0.035, 0.03))
+parser.add_argument("--dr", type=int, default=1, choices=[0, 1], help="1=enable V2.2 Sim2Real domain randomization")
+parser.add_argument("--friction_range", type=float, nargs=2, default=(0.45, 1.15))
+parser.add_argument("--mass_range", type=float, nargs=2, default=(-0.5, 2.5))
+parser.add_argument("--com_z_range", type=float, nargs=2, default=(-0.015, 0.035))
+parser.add_argument("--delay_substeps_max", type=int, default=3, help="Max control delay in 5ms physics substeps (3 = 15ms)")
+parser.add_argument("--kp_range", type=float, nargs=2, default=(0.88, 1.12))
+parser.add_argument("--kd_range", type=float, nargs=2, default=(0.85, 1.15))
+parser.add_argument("--push_prob", type=float, default=0.004)
+parser.add_argument("--push_vel", type=float, default=0.35)
+parser.add_argument("--q_bias_max", type=float, default=0.025)
+parser.add_argument("--g_bias_max", type=float, default=0.020)
+parser.add_argument("--w_bias_max", type=float, default=0.04)
+parser.add_argument("--const_goal_frac", type=float, default=0.25, help="Fraction of rollouts with constant ZOH joystick goal")
 parser.add_argument("--z_stand", type=float, default=0.40, help="Target nominal standing height [m]")
 parser.add_argument("--z_reset", type=float, default=0.42, help="Spawn/reset root height [m] (wheels touch ground)")
 parser.add_argument("--settle_steps", type=int, default=0, help="Optional passive settle diagnostic steps (0=use z_stand)")
@@ -70,22 +83,33 @@ parser.add_argument("--lin_vel_x", type=float, nargs=2, default=(-1.5, 1.5))
 parser.add_argument("--ang_vel_z", type=float, nargs=2, default=(-1.5, 1.5))
 parser.add_argument("--num_clips", type=int, default=128)
 parser.add_argument("--clip_frames", type=int, default=1500)
-parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "stage2_v21"))
+parser.add_argument("--log_dir", type=str, default=os.path.join(REPO, "logs", "stage2_v22_blind"))
 parser.add_argument("--seed", type=int, default=0)
 parser.add_argument("--resume", type=str, default=None)
 parser.add_argument("--init_from", type=str, default=None, help="Warm-start from an earlier stage checkpoint (zero-pads new terrain/scan inputs)")
-parser.add_argument("--terrain", type=str, default="flat", choices=["flat", "mixed", "eval_stage2"])
+parser.add_argument("--terrain", type=str, default="mixed_v22", choices=["flat", "mixed", "mixed_v22", "eval_stage2"])
 parser.add_argument("--terrain_scale", type=float, default=1.0, help="Vertical amplitude multiplier for terrain heightfield")
 parser.add_argument("--terrain_sigma_smooth", type=float, default=0.80, help="Gaussian low-pass sigma [m] for active-suspension height target")
 parser.add_argument("--policy_scan", type=int, default=0, choices=[0, 1], help="0=blind proprioceptive policy, 1=height-scan policy")
-parser.add_argument("--hip_action_scale", type=float, default=0.10, help="Hip abduction action scale [rad] (V2.1 Plan A anti-splay)")
-parser.add_argument("--w_track_ang", type=float, default=2.0)
-parser.add_argument("--w_track_ang_sq", type=float, default=-1.20)
-parser.add_argument("--w_leg_pos", type=float, default=-0.08)
+parser.add_argument("--hip_action_scale", type=float, default=0.10, help="Hip abduction action scale [rad] (Plan A anti-splay)")
+parser.add_argument("--kp_hip", type=float, default=40.0)
+parser.add_argument("--kd_hip", type=float, default=1.2)
+parser.add_argument("--use_armature", type=int, default=1, choices=[0, 1], help="1=enable V2.2 light joint friction + spec armature (0.0)")
+parser.add_argument("--use_prev_action", type=int, default=1, choices=[0, 1], help="1=pass a_{t-1} to WorldModel for exact sub-step latency modeling")
+parser.add_argument("--w_track_ang", type=float, default=2.5)
+parser.add_argument("--w_track_ang_sq", type=float, default=-1.60)
+parser.add_argument("--w_leg_pos", type=float, default=-0.35)
+parser.add_argument("--w_leg_sym", type=float, default=-0.60)
 parser.add_argument("--w_hip_pos", type=float, default=-8.00)
 parser.add_argument("--w_hip_vel", type=float, default=-0.06)
-parser.add_argument("--w_back_acc_z", type=float, default=-0.55)
+parser.add_argument("--w_back_acc_z", type=float, default=-1.20)
+parser.add_argument("--w_smooth_acc_exp", type=float, default=2.0)
+parser.add_argument("--sigma_smooth_acc", type=float, default=1.2)
+parser.add_argument("--w_back_jerk", type=float, default=-2.0e-4)
 parser.add_argument("--w_orient_sq", type=float, default=-3.5)
+parser.add_argument("--w_action_rate", type=float, default=-0.06)
+parser.add_argument("--w_action_acc", type=float, default=-0.025)
+parser.add_argument("--w_joint_torque", type=float, default=-5.0e-5)
 parser.add_argument("--w_dof_limits", type=float, default=-1.50)
 parser.add_argument("--w_standstill", type=float, default=-1.50)
 parser.add_argument("--w_wheel_lift", type=float, default=-0.25)
@@ -140,9 +164,23 @@ def main() -> None:
     if terrain is not None:
         print(f"[train] {terrain.describe()} | policy_scan={args.policy_scan} (scan_dim={scan_dim})", flush=True)
 
-    sim_cfg = make_sim_cfg(dev, friction=args.friction)
+    dr_on = bool(args.dr)
+    use_armature = bool(args.use_armature)
+    use_prev_action = bool(args.use_prev_action)
+    ground_mu = max(float(args.friction), float(args.friction_range[1]) + 0.05) if dr_on else float(args.friction)
+    combine_mode = "min" if dr_on else "max"
+
+    sim_cfg = make_sim_cfg(dev, friction=ground_mu, combine_mode=combine_mode)
     sim, scene, robot = make_world(
-        sim_cfg, args.num_envs, env_spacing=args.env_spacing, friction=args.friction, terrain=terrain
+        sim_cfg,
+        args.num_envs,
+        env_spacing=args.env_spacing,
+        friction=ground_mu,
+        terrain=terrain,
+        friction_combine=combine_mode,
+        kp_hip=args.kp_hip,
+        kd_hip=args.kd_hip,
+        use_armature=use_armature,
     )
     lim = _t(robot.data.joint_pos_limits)
     qd_lim = _t(robot.data.joint_vel_limits)
@@ -151,6 +189,8 @@ def main() -> None:
         q_lo=lim[0, :, 0].clone(),
         q_hi=lim[0, :, 1].clone(),
         hip_action_scale=args.hip_action_scale,
+        kp_hip=args.kp_hip,
+        kd_hip=args.kd_hip,
     )
     print(f"[train] {spec.describe()}", flush=True)
 
@@ -182,10 +222,17 @@ def main() -> None:
         w_track_ang=args.w_track_ang,
         w_track_ang_sq=args.w_track_ang_sq,
         w_leg_pos=args.w_leg_pos,
+        w_leg_sym=args.w_leg_sym,
         w_hip_pos=args.w_hip_pos,
         w_hip_vel=args.w_hip_vel,
         w_back_acc_z=args.w_back_acc_z,
+        w_smooth_acc_exp=args.w_smooth_acc_exp,
+        sigma_smooth_acc=args.sigma_smooth_acc,
+        w_back_jerk=args.w_back_jerk,
         w_orient_sq=args.w_orient_sq,
+        w_action_rate=args.w_action_rate,
+        w_action_acc=args.w_action_acc,
+        w_joint_torque=args.w_joint_torque,
         w_dof_limits=args.w_dof_limits,
         w_standstill=args.w_standstill,
         w_wheel_lift=args.w_wheel_lift,
@@ -204,6 +251,17 @@ def main() -> None:
         z_stand=z_reset,
         friction=args.friction,
         com_random=tuple(args.com_random),
+        com_z_range=tuple(args.com_z_range) if dr_on else None,
+        friction_range=tuple(args.friction_range) if dr_on else None,
+        mass_range=tuple(args.mass_range) if dr_on else (0.0, 0.0),
+        delay_substeps_max=args.delay_substeps_max if dr_on else 0,
+        kp_range=tuple(args.kp_range) if dr_on else (1.0, 1.0),
+        kd_range=tuple(args.kd_range) if dr_on else (1.0, 1.0),
+        push_prob=args.push_prob if dr_on else 0.0,
+        push_vel=args.push_vel,
+        q_bias_max=args.q_bias_max if dr_on else 0.0,
+        g_bias_max=args.g_bias_max if dr_on else 0.0,
+        w_bias_max=args.w_bias_max if dr_on else 0.0,
         terrain=terrain,
     )
 
@@ -213,7 +271,13 @@ def main() -> None:
     CRITIC_IN = mdp.inv_dim + mdp.critic_extra + GOAL_DIM + terrain_dim
 
     wm = WorldModel(
-        mdp.inv_dim, spec.na, mdp.xi_dim, mdp.wm_out_dim, hidden=args.wm_hidden, terrain_dim=terrain_dim
+        mdp.inv_dim,
+        spec.na,
+        mdp.xi_dim,
+        mdp.wm_out_dim,
+        hidden=args.wm_hidden,
+        terrain_dim=terrain_dim,
+        use_prev_action=use_prev_action,
     ).to(dev)
     pi = Policy(mdp.obs_dim, spec.na, GOAL_DIM, hist=Hh, scan_dim=scan_dim).to(dev)
     critic = Critic(CRITIC_IN).to(dev)
@@ -272,14 +336,14 @@ def main() -> None:
             parts.append(terrain.relief(S[0], S[1]))
         return torch.cat(parts, dim=-1)
 
-    def _wm_rollout(s, a, xi):
+    def _wm_rollout(s, a, a_prev, xi):
         k = a.shape[1]
         S = mdp.unflatten_state(s[:, 0])
         preds = []
         for j in range(k):
             rel = terrain.relief(S[0], S[1]) if terrain is not None else None
             hg = terrain.height(S[0][..., :2]) if terrain is not None else None
-            S = wm.step(S, a[:, j], normalize_xi(xi[:, j]), relief=rel, h_ground=hg)
+            S = wm.step(S, a[:, j], normalize_xi(xi[:, j]), relief=rel, h_ground=hg, a_prev=a_prev[:, j])
             preds.append(S)
         return tuple(torch.stack([P[i] for P in preds], dim=1) for i in range(6))
 
@@ -290,16 +354,21 @@ def main() -> None:
         denom = mask.sum().clamp(min=1.0)
         return (e * mask).sum() / denom, (e[:, -1] * mask[:, -1]).sum() / mask[:, -1].sum().clamp(min=1.0)
 
-    def _imag_step(S, o_hist, f, xi_n, g):
+    def _imag_step(S, o_hist, f, xi_n, g, a_prev, const_mask, q_b, g_b, w_b):
         rel = terrain.relief(S[0], S[1]) if terrain is not None else None
         hg = terrain.height(S[0][..., :2]) if terrain is not None else None
         scan = mdp.add_scan_noise(rel) if (scan_dim > 0 and rel is not None) else None
         a = torch.clamp(pi(o_hist, g, scan=scan), -spec.action_clip, spec.action_clip)
-        S1 = mdp.sanitize(wm.step(S, a, xi_n, relief=rel, h_ground=hg))
-        o1 = mdp.add_noise(mdp.obs(S1, a))
+        S1 = mdp.sanitize(wm.step(S, a, xi_n, relief=rel, h_ground=hg, a_prev=a_prev))
+        o1 = mdp.add_noise(mdp.add_obs_bias(mdp.obs(S1, a), q_b, g_b, w_b))
         o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), dim=1)
         f1 = f + 1
-        return S1, a, o_hist, f1, cmd.goal(f1, K)
+        g_fut = cmd.goal(f1, K)
+        if const_mask is not None:
+            g1 = torch.where(const_mask[:, None], cmd.cmd_at(f1).repeat(1, K), g_fut)
+        else:
+            g1 = g_fut
+        return S1, a, o_hist, f1, g1
 
     if args.compile:
         _wm_rollout = torch.compile(_wm_rollout)
@@ -319,6 +388,7 @@ def main() -> None:
     buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, mdp.state_dim, spec.na, mdp.xi_dim)
     archive = RareWindowArchive(args.archive_size, args.wm_window, mdp.state_dim, spec.na, mdp.xi_dim, dev)
     explore_mask = torch.arange(args.num_envs, device=dev) < int(args.explore_frac * args.num_envs)
+    const_goal_env = (torch.rand(args.num_envs, device=dev) < args.const_goal_frac) if args.const_goal_frac > 0.0 else None
     ou_noise = torch.zeros(args.num_envs, spec.na, device=dev)
     ou_drive = torch.zeros(args.num_envs, 2, device=dev)  # structured (common_vel, diff_yaw) wheel excitation
     wheel_names = [spec.joint_names[i] for i in spec.wheel_idx]
@@ -365,7 +435,7 @@ def main() -> None:
             z = torch.zeros((), device=dev)
             return z, z
         w = sample_wm_batch()
-        S_hat = _wm_rollout(w["s"], w["a"], w["xi"])
+        S_hat = _wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
         loss, e_last = _wm_err(S_hat, w["s1"], w["mask"])
         opt_wm.zero_grad(set_to_none=True)
         loss.backward()
@@ -402,23 +472,35 @@ def main() -> None:
         xi_n = normalize_xi(s["xi"])
         f = s["f"]
         a_prev = s["a_prev"]
+        a_prev2_0 = s["a_prev2"]
         a_back_0 = s["a_back"]
         B = s["s"].shape[0]
 
+        q_b = torch.empty(B, spec.nq, device=dev).uniform_(-args.q_bias_max, args.q_bias_max) if (dr_on and args.q_bias_max > 0.0) else None
+        if dr_on and args.g_bias_max > 0.0:
+            g_b = torch.zeros(B, 3, device=dev)
+            g_b[:, :2].uniform_(-args.g_bias_max, args.g_bias_max)
+        else:
+            g_b = None
+        w_b = torch.empty(B, 3, device=dev).uniform_(-args.w_bias_max, args.w_bias_max) if (dr_on and args.w_bias_max > 0.0) else None
+        const_mask = (torch.rand(B, device=dev) < args.const_goal_frac) if args.const_goal_frac > 0.0 else None
+
         with torch.no_grad():
             o_hist = mdp.obs(mdp.unflatten_state(h["s"]), h["a_prev"])
+            o_hist = mdp.add_obs_bias(o_hist, q_b, g_b, w_b)
         o_hist = mdp.add_noise(o_hist)
 
         set_requires_grad(wm, False)
         set_requires_grad(critic, False)
 
-        g0 = cmd.goal(f, K)
+        g0_fut = cmd.goal(f, K)
+        g0 = torch.where(const_mask[:, None], cmd.cmd_at(f).repeat(1, K), g0_fut) if const_mask is not None else g0_fut
         g, S = g0, S0
         S_prevs, S_nexts, As, Aps, Fs, Gs = [], [], [], [], [], []
         for _ in range(HZ):
             S_prevs.append(S)
             Aps.append(a_prev)
-            S, a_prev, o_hist, f, g = _imag_step(S, o_hist, f, xi_n, g)
+            S, a_prev, o_hist, f, g = _imag_step(S, o_hist, f, xi_n, g, a_prev, const_mask, q_b, g_b, w_b)
             S_nexts.append(S)
             As.append(a_prev)
             Fs.append(f)
@@ -429,6 +511,7 @@ def main() -> None:
         # Compute analytic back-center accel across horizon so jerk is differentiable across consecutive steps
         a_back_seq, _, _ = mdp.back_accel(S_prev_seq, S_next_seq)  # (HZ, B, 3)
         a_back_prev_seq = torch.cat((a_back_0.unsqueeze(0), a_back_seq[:-1]), dim=0)
+        Ap2s = [a_prev2_0] + Aps[:-1]
 
         flat = lambda x: x.flatten(0, 1)  # noqa: E731
         S_prev_flat = tuple(flat(t) for t in S_prev_seq)
@@ -436,9 +519,12 @@ def main() -> None:
         f_flat = flat(torch.stack(Fs, dim=0))
         a_flat = flat(torch.stack(As, dim=0))
         ap_flat = flat(torch.stack(Aps, dim=0))
+        ap2_flat = flat(torch.stack(Ap2s, dim=0))
         abp_flat = flat(a_back_prev_seq)
 
-        r_flat, _ = mdp.reward(S_prev_flat, S_next_flat, f_flat, a_flat, ap_flat, a_back_prev=abp_flat, terms=False)
+        r_flat, _ = mdp.reward(
+            S_prev_flat, S_next_flat, f_flat, a_flat, ap_flat, a_back_prev=abp_flat, a_prev2=ap2_flat, terms=False
+        )
         d_flat = mdp.soft_termination(S_next_flat)
         r = r_flat.view(HZ, B)
         d = d_flat.view(HZ, B)
@@ -509,7 +595,7 @@ def main() -> None:
     # 6. Collect
     stats = {
         k: []
-        for k in ("r", "ep_len", "ep_ret", "term", "done", "ab_rms", "abz_rms", "aberr_rms", "jerk", "e_vx", "e_wz", "hip_deg")
+        for k in ("r", "ep_len", "ep_ret", "term", "done", "ab_rms", "abz_rms", "aberr_rms", "jerk", "e_vx", "e_wz", "hip_deg", "da2")
     }
     agg = {k: [] for k in ("wm", "wm8", "pi", "v", "ir", "gn", "surv")}
 
@@ -523,7 +609,10 @@ def main() -> None:
         sigma_drv = drv_scale * math.sqrt(2.0 * 1.2)
         for _ in range(n_steps):
             S = env.state()
-            o = mdp.add_noise(mdp.obs(S, env.a_prev))
+            o_raw = mdp.obs(S, env.a_prev)
+            if dr_on:
+                o_raw = mdp.add_obs_bias(o_raw, env.q_bias, env.g_bias, env.w_bias)
+            o = mdp.add_noise(o_raw)
             fresh = env.ep_step == 0
             obs_hist = torch.where(
                 fresh[:, None, None],
@@ -532,7 +621,8 @@ def main() -> None:
             )
             ou_noise = torch.where(fresh[:, None], torch.zeros_like(ou_noise), ou_noise)
             ou_drive = torch.where(fresh[:, None], torch.zeros_like(ou_drive), ou_drive)
-            g = cmd.goal(env.f, K)
+            g_fut = cmd.goal(env.f, K)
+            g = torch.where(const_goal_env[:, None], cmd.cmd_at(env.f).repeat(1, K), g_fut) if const_goal_env is not None else g_fut
             pi.obs_norm.update(o)
             pi.goal_norm.update(g)
 
@@ -558,11 +648,13 @@ def main() -> None:
             a = torch.clamp(a_det + noise, -spec.action_clip, spec.action_clip)
 
             out = env.step(a)
-            buffer.add(out)
+            # Break WM sequence mask across unobservable random velocity pushes without faking episode done stats
+            buf_tr = {**out, "done": out["done"] | out["pushed"]}
+            buffer.add(buf_tr)
             S0, S1 = mdp.unflatten_state(out["s"]), mdp.unflatten_state(out["s1"])
             rel0 = terrain.relief(S0[0], S0[1]) if terrain is not None else None
             hg0 = terrain.height(S0[0][..., :2]) if terrain is not None else None
-            wm.in_norm.update(wm.inputs(S0, out["a"], normalize_xi(out["xi"]), relief=rel0, h_ground=hg0))
+            wm.in_norm.update(wm.inputs(S0, out["a"], normalize_xi(out["xi"]), relief=rel0, h_ground=hg0, a_prev=out["a_prev"]))
             wm.out_norm.update(wm.targets(S0, S1))
             sim_steps += args.num_envs
 
@@ -575,6 +667,7 @@ def main() -> None:
             stats["e_vx"].append(float(terms["e_vx"].mean()))
             stats["e_wz"].append(float(terms["e_wz"].mean()))
             stats["hip_deg"].append(math.degrees(float(terms["hip_dev_rms"].mean())))
+            stats["da2"].append(float(terms["da2_norm"].mean()))
             if "ep_len" in out:
                 stats["ep_len"].append(float(out["ep_len"].mean()))
                 stats["ep_ret"].append(float(out["ep_ret_norm"].mean()))
@@ -595,6 +688,11 @@ def main() -> None:
             "z_stand": z_stand,
             "terrain_dim": terrain_dim,
             "scan_dim": scan_dim,
+            "xi_dim": mdp.xi_dim,
+            "use_prev_action": use_prev_action,
+            "use_armature": use_armature,
+            "kp_hip": float(args.kp_hip),
+            "kd_hip": float(args.kd_hip),
             "default_q": default_q.cpu(),
             "args": vars(args),
             "spec": spec.to_meta(),
@@ -608,7 +706,8 @@ def main() -> None:
                 k: ck[k]
                 for k in (
                     "pi", "wm", "critic", "iteration", "wall_time", "sim_steps",
-                    "z_stand", "terrain_dim", "scan_dim", "default_q", "args", "spec", "saved_at",
+                    "z_stand", "terrain_dim", "scan_dim", "xi_dim", "use_prev_action",
+                    "use_armature", "kp_hip", "kd_hip", "default_q", "args", "spec", "saved_at",
                 )
             }
             cpath = os.path.join(args.log_dir, f"ckpt_{it_num:06d}.pt")
@@ -629,7 +728,7 @@ def main() -> None:
     if os.path.getsize(log_path) == 0:
         log_f.write(
             "iteration,wall_min,sim_steps,wm_loss,wm_err8,pi_loss,v_loss,imag_rew,pi_gn,imag_surv,"
-            "sim_rew,ep_len,term_frac,ab_rms,abz_rms,aberr_rms,jerk,e_vx,e_wz,hip_deg,it_per_s,lr\n"
+            "sim_rew,ep_len,term_frac,ab_rms,abz_rms,aberr_rms,jerk,e_vx,e_wz,hip_deg,da2,it_per_s,lr\n"
         )
 
     t_start = time.time() - wall_offset
@@ -677,7 +776,7 @@ def main() -> None:
                 it + 1, wall_min, sim_steps, avg(agg["wm"]), avg(agg["wm8"]), avg(agg["pi"]), avg(agg["v"]),
                 avg(agg["ir"]), avg(agg["gn"]), avg(agg["surv"]), avg(stats["r"]), avg(stats["ep_len"]),
                 term_frac, avg(stats["ab_rms"]), avg(stats["abz_rms"]), avg(stats["aberr_rms"]),
-                avg(stats["jerk"]), avg(stats["e_vx"]), avg(stats["e_wz"]), avg(stats["hip_deg"]), ips, lr,
+                avg(stats["jerk"]), avg(stats["e_vx"]), avg(stats["e_wz"]), avg(stats["hip_deg"]), avg(stats["da2"]), ips, lr,
             ]
             log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row) + "\n")
             log_f.flush()
@@ -687,7 +786,7 @@ def main() -> None:
                 f"imag_r {row[7]:.3f} surv {row[9]:.3f} | "
                 f"sim_r {row[10]:.3f} ep {row[11]:.0f} term {term_frac:.2f} | "
                 f"a_back {row[13]:.2f} (az {row[14]:.2f} err {row[15]:.2f}) | "
-                f"e_vx {row[17]:.3f} e_wz {row[18]:.3f} hip {row[19]:.2f}deg | {ips:.1f} it/s",
+                f"e_vx {row[17]:.3f} e_wz {row[18]:.3f} hip {row[19]:.2f}deg da2 {row[20]:.2f} | {ips:.1f} it/s",
                 flush=True,
             )
 

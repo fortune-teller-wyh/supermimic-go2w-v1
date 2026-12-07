@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import torch
 
-ARCHIVE_KEYS = ("s", "s1", "a", "xi", "done", "mask")
+ARCHIVE_KEYS = ("s", "s1", "a", "a_prev", "xi", "done", "mask")
 
 
 class ReplayBuffer:
@@ -21,6 +21,7 @@ class ReplayBuffer:
             "s1": (state_dim, f),
             "a": (act_dim, f),
             "a_prev": (act_dim, f),
+            "a_prev2": (act_dim, f),
             "a_back": (3, f),
             "xi": (xi_dim, f),
             "r": ((), f),
@@ -38,7 +39,10 @@ class ReplayBuffer:
 
     def add(self, tr: dict) -> None:
         for k in self.fields:
-            self.data[k][self.ptr] = tr[k]
+            if k in tr:
+                self.data[k][self.ptr] = tr[k]
+            else:
+                self.data[k][self.ptr].zero_()
         self.ptr = (self.ptr + 1) % self.T
         self.size = min(self.size + 1, self.T)
 
@@ -53,7 +57,7 @@ class ReplayBuffer:
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)
-        out = {key: self.data[key][rows, e] for key in ("s", "s1", "a", "xi", "done", "term", "a_back")}
+        out = {key: self.data[key][rows, e] for key in ("s", "s1", "a", "a_prev", "xi", "done", "term", "a_back")}
         d = out["done"].float()
         out["mask"] = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1.0 - d[:, :-1]), -1), -1)
         return out
@@ -69,7 +73,7 @@ class ReplayBuffer:
         back = torch.minimum(back, age.unsqueeze(-1))
         hrows = self._row(age.unsqueeze(-1) - back)
         henv = env.unsqueeze(-1).expand_as(hrows)
-        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "a_back", "xi", "f")}
+        start = {k: self.data[k][row, env] for k in ("s", "a_prev", "a_prev2", "a_back", "xi", "f")}
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev")}
         return start, hist_d
 
@@ -89,6 +93,7 @@ class RareWindowArchive:
             "s": torch.zeros(self.cap, self.k, state_dim, device=device),
             "s1": torch.zeros(self.cap, self.k, state_dim, device=device),
             "a": torch.zeros(self.cap, self.k, act_dim, device=device),
+            "a_prev": torch.zeros(self.cap, self.k, act_dim, device=device),
             "xi": torch.zeros(self.cap, self.k, xi_dim, device=device),
             "done": torch.zeros(self.cap, self.k, dtype=torch.bool, device=device),
             "mask": torch.zeros(self.cap, self.k, device=device),

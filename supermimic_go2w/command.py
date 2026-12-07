@@ -159,13 +159,16 @@ class CommandLib:
                         tgt = torch.tensor([0.0, 0.0, 0.0, randu(*height)], dtype=torch.float32)
                     else:
                         mode = torch.rand(1, generator=g).item()
-                        if mode < 0.45:
+                        if mode < 0.35:
                             # Straight varying speed
                             tgt = torch.tensor([randu(*lin_vel_x), 0.0, 0.0, randu(*height)], dtype=torch.float32)
-                        elif mode < 0.70:
-                            # Turning in place or gentle arc
+                        elif mode < 0.55:
+                            # Pure in-place pivot turn (trains sharp skid-steering without splay)
+                            tgt = torch.tensor([0.0, 0.0, randu(*ang_vel_z), randu(*height)], dtype=torch.float32)
+                        elif mode < 0.72:
+                            # Turning arc
                             tgt = torch.tensor(
-                                [randu(-0.3, 0.5), 0.0, randu(*ang_vel_z), randu(*height)],
+                                [randu(-0.3, 0.6), 0.0, randu(*ang_vel_z), randu(*height)],
                                 dtype=torch.float32,
                             )
                         else:

@@ -1,0 +1,232 @@
+{
+  "source_ckpt": "/home/intern/Yuhan-Wang/supermimic_go2w/logs/stage2_v22_blind/ckpt_007000.pt",
+  "iteration": 7000,
+  "obs_dim": 50,
+  "obs_layout": [
+    "q_leg_rel(12)",
+    "qd_leg(12)",
+    "qd_wheel(4)",
+    "w_b(3)",
+    "g_b(3)",
+    "a_prev(16)"
+  ],
+  "goal_dim": 40,
+  "goal_frames": 10,
+  "cmd_dim": 4,
+  "cmd_layout": [
+    "vx_cmd",
+    "vy_cmd",
+    "wz_cmd",
+    "h_cmd"
+  ],
+  "hist": 8,
+  "scan_dim": 0,
+  "act_dim": 16,
+  "z_stand": 0.4,
+  "use_armature": true,
+  "default_q": [
+    0.0,
+    -0.0,
+    0.0,
+    -0.0,
+    0.800000011920929,
+    0.800000011920929,
+    0.800000011920929,
+    0.800000011920929,
+    -1.5,
+    -1.5,
+    -1.5,
+    -1.5,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "spec": {
+    "joint_names": [
+      "FL_hip_joint",
+      "FR_hip_joint",
+      "RL_hip_joint",
+      "RR_hip_joint",
+      "FL_thigh_joint",
+      "FR_thigh_joint",
+      "RL_thigh_joint",
+      "RR_thigh_joint",
+      "FL_calf_joint",
+      "FR_calf_joint",
+      "RL_calf_joint",
+      "RR_calf_joint",
+      "FL_foot_joint",
+      "FR_foot_joint",
+      "RL_foot_joint",
+      "RR_foot_joint"
+    ],
+    "leg_idx": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "wheel_idx": [
+      12,
+      13,
+      14,
+      15
+    ],
+    "q_idx": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "qd_idx": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+    ],
+    "leg_action_scales": [
+      0.1,
+      0.1,
+      0.1,
+      0.1,
+      0.3,
+      0.3,
+      0.3,
+      0.3,
+      0.3,
+      0.3,
+      0.3,
+      0.3
+    ],
+    "hip_local_idx": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "thigh_local_idx": [
+      4,
+      5,
+      6,
+      7
+    ],
+    "calf_local_idx": [
+      8,
+      9,
+      10,
+      11
+    ],
+    "leg_triplets": [
+      [
+        0,
+        4,
+        8
+      ],
+      [
+        1,
+        5,
+        9
+      ],
+      [
+        2,
+        6,
+        10
+      ],
+      [
+        3,
+        7,
+        11
+      ]
+    ],
+    "leg_kp": [
+      40.0,
+      40.0,
+      40.0,
+      40.0,
+      25.0,
+      25.0,
+      25.0,
+      25.0,
+      25.0,
+      25.0,
+      25.0,
+      25.0
+    ],
+    "leg_kd": [
+      1.2,
+      1.2,
+      1.2,
+      1.2,
+      0.5,
+      0.5,
+      0.5,
+      0.5,
+      0.5,
+      0.5,
+      0.5,
+      0.5
+    ],
+    "leg_effort_limit": [
+      23.7,
+      23.7,
+      23.7,
+      23.7,
+      23.7,
+      23.7,
+      23.7,
+      23.7,
+      35.55,
+      35.55,
+      35.55,
+      35.55
+    ],
+    "back_offset": [
+      0.0,
+      0.0,
+      0.06
+    ],
+    "sim_dt": 0.005,
+    "decimation": 4,
+    "control_dt": 0.02,
+    "action_scale_wheel": 10.0,
+    "kd_wheel": 0.5,
+    "effort_limit_wheel": 23.7,
+    "wheel_vel_limit": 30.1,
+    "action_clip": 3.0,
+    "armature": {
+      "hip": 0.0,
+      "thigh": 0.0,
+      "calf": 0.0,
+      "wheel": 0.0
+    }
+  }
+}

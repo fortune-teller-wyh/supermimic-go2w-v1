@@ -4,6 +4,86 @@ Differentiable world-model + BPTT locomotion control (SuperMimic-style, **no PPO
 
 ---
 
+## Stage 2 Milestone (V2.2 Blind): Sim2Real Domain Randomization, Symmetric Stance & High-Contrast Rendering
+
+Trained from scratch for 7,000 iterations (~7.17M env steps, 1,024 parallel envs, ~27 min on RTX 5090) as a **pure proprioceptive blind** controller (`policy_scan=0`, zero exteroceptive sensors required on hardware) targeting smooth back-center acceleration and Sim2Real transfer on a real Unitree Go2-W.
+
+### Key Engineering Upgrades in V2.2
+
+- **High-Contrast Terrain Rendering & Lighting (Zero Physics Change)**: Calibrated `HeightfieldTerrain.to_trimesh()` linear vertex colors (`primvars:displayColor` bound via matte `UsdPreviewSurface`, `roughness=0.88`) with dark-slate flats, cool steel-blue troughs, warm terracotta crests, 2 cm contour bands, crisp `0.5 m / 1.0 m` grid lines, soft slate sky `DomeLight(420)`, and 32°-elevation cross-lit `DistantLight(2200)` (`mesh_err = 0.00e+00`).
+- **Full Sim2Real Domain Randomization & 8-Dim Privileged Context (`XI_DIM=8`)**:
+  - Per-env friction randomization `μ ∈ [0.45, 1.15]` with PhysX `combine_mode="min"` (preventing high ground friction from masking slippery tires).
+  - Per-env base payload randomization `Δm ∈ [-0.5, +2.5] kg` with proportional inertia tensor scaling and asymmetric vertical CoM shift `Δz_com ∈ [-1.5, +3.5] cm`.
+  - Per-env actuator PD gain randomization (`kp × [0.88, 1.12]`, `kd × [0.85, 1.15]`, lateral hip PD tuned to `KP_HIP=40, KD_HIP=1.2`).
+  - Per-episode vectorized sub-step control latency randomization (`0 / 5 / 10 / 15 ms`, matching real Go2-W SDK2 + ONNX loop latency), paired with `WorldModel(use_prev_action=True)` so 16-step BPTT differentiates through sub-step actuator lag accurately.
+  - Per-episode constant sensor zero-biases (`q_bias ±0.025 rad`, `g_bias ±0.020`, `w_bias ±0.04 rad/s`), random planar push impulses (`p=0.004`, `±0.35 m/s`, masked from WM transition windows via `done | pushed`), and 25% zero-order-hold constant-horizon goals (`const_goal_frac=0.25`) for real-time joystick control.
+- **Terrain-Gated L/R Leg Symmetry & Second-Order Smoothness**: Added `w_leg_sym = -0.60` (automatically relaxed up to 80% when left/right wheel ground heights differ on asymmetric moguls) + `w_leg_pos = -0.35` to eliminate asymmetric "scissor-leg" postures while preserving independent bump absorption, plus 2nd-order action acceleration penalty `w_action_acc = -0.025` (`||a_t - 2a_{t-1} + a_{t-2}||^2`).
+- **Expanded `mixed_v22` Terrain & Official Faceted-Wheel Physics Finding**: Added `6.5°–11°` slopes and `9.5 cm` speed bumps (`mixed_v22`). Diagnostic FFT + 2×2 ablations revealed that the official Go2-W URDF uses faceted DAE wheel meshes (`left_wheel.dae` / `right_wheel.dae`), producing a `20–25 Hz` passive rolling buzz (`0.577 m/s²` open-loop on flat ground) that large synthetic `armature (0.01–0.02)` amplifies into chassis ringing (`>1.1 m/s²`); keeping `armature=0.0` with light bearing friction (`0.01` leg / `0.005` wheel) preserves compliant suspension.
+- **Zero-Retrain Sim2Real Diagnostic Tool & Deployment Export**: Added [`tools/diag_sim2real.py`](tools/diag_sim2real.py) (8 stress conditions + 3-band `a_back_z` PSD + peak torque utilization + deterministic WM parity) and enriched [`tools/export_onnx.py`](tools/export_onnx.py) JSON metadata (`obs_layout`, `cmd_layout`, wheel scales/damping/limits).
+
+### Stage 2 V2.2 Blind Quantitative Evaluation
+
+#### 1. Undulating & Flat Evaluation Comparison (`eval_stage2` & `flat`, 5 scenarios × 8 s)
+
+| Metric (5-Scenario Mean) | V2.1 Blind (`eval_stage2`) | V2.1 Scan (`eval_stage2`) | **V2.2 Blind (`eval_stage2`)** | **V2.2 Blind (`flat`)** |
+| :--- | :---: | :---: | :---: | :---: |
+| `vx_rmse` (m/s) | `0.055` | **`0.034`** | `0.069` | `0.115` |
+| **`wz_rmse`** (rad/s) | `0.169` | `0.069` | **`0.055`** (**-67%** vs V2.1 Blind) | **`0.063`** |
+| `height_rmse` (cm) | `1.11 cm` | **`0.74 cm`** | `1.08 cm` | `0.99 cm` |
+| **`tilt_rms_deg`** (°) | `1.82°` | `1.49°` | **`1.44°`** (**-21%**) | **`1.14°`** |
+| **`hip_dev_rms_deg`** (max) | `2.59°` (`13.14°`) | **`1.32°`** (`6.26°`) | `1.71°` (**max `5.35°`**, **-59%**) | `2.04°` (`6.40°`) |
+| `leg_dev_rms` / `leg_sym_rms` | — | — | `7.89°` / `5.93°` | `8.81°` / `4.46°` |
+| `a_back_z_rms` at `0 ms` (m/s²) | **`0.441`** | `0.467` | `0.645` (`0.515` at `5 ms`, `0.542` at `10 ms`*) | `0.623` |
+| `wheel_lift` (mm) | **`0.08 mm`** | `0.12 mm` | **`0.09 mm`** | **`0.02 mm`** |
+| Survival Rate | **`100%`** | **`100%`** | **`100%`** | **`100%`** |
+
+*\*Note on `0 ms` vs real-robot `5–15 ms` latency*: Because V2.2 Blind is trained across `{0, 5, 10, 15 ms}` sub-step latency (mean `7.5 ms`), its phase compensation centers on real-robot `5–10 ms` delay (see exact sweep below), where it achieves `az = 0.515–0.542 m/s²` over undulating terrain — smoother than passive open-loop rolling on flat ground (`0.577 m/s²`).
+
+#### 2. Exact `0–20 ms` Sub-Step Control Latency Sweep (`eval_stage2`, `scale=1.0`)
+
+| Control Latency | V2.1 Blind (`0 ms` trained) `az` / `wz` / `tilt` | **V2.2 Blind (`0–15 ms` trained) `az` / `wz` / `tilt`** |
+| :--- | :---: | :---: |
+| `0 ms` (ideal sim) | **`0.434`** / `0.188` / `1.93°` | `0.647` / **`0.056`** / **`1.47°`** |
+| **`5 ms`** (real Go2-W) | `0.474` / `0.184` / `1.99°` | `0.515` / **`0.059`** / **`1.44°`** |
+| **`10 ms`** (real Go2-W) | `0.581` / `0.184` / `2.01°` | **`0.542`** / **`0.059`** / **`1.47°`** |
+| **`15 ms`** (high load) | `0.672` / `0.190` / `2.11°` | **`0.661`** / **`0.065`** / **`1.48°`** |
+| **`20 ms`** (1-step worst) | `0.919` / `0.191` / `2.05°` | **`0.889`** / **`0.071`** / **`1.66°`** |
+
+#### 3. 8-Condition Sim2Real Stress Diagnostic (`tools/diag_sim2real.py`, `eval_stage2`)
+
+| Condition | **V2.2 Blind (`s=1.0`)** `surv` / `wz` / `tilt` / `az` / `hip_max` | **V2.2 Blind (`s=1.5`, +50% terrain)** `surv` / `wz` / `tilt` / `az` / `hip_max` | V2.1 Blind (`s=1.0`) `wz` / `tilt` / `az` / `hip_max` |
+| :--- | :---: | :---: | :---: |
+| `nominal` | `100%` / **`0.056`** / **`1.43°`** / `0.648` / **`5.4°`** | `100%` / `0.063` / `1.66°` / `0.689` / `6.2°` | `0.168` / `1.89°` / `0.456` / `12.9°` |
+| `const_goal` (ZOH joystick) | `100%` / **`0.048`** / **`1.43°`** / `0.646` / **`5.1°`** | `100%` / `0.051` / `1.68°` / `0.677` / `6.0°` | `0.178` / `1.81°` / `0.425` / `13.8°` |
+| `delay_20ms` | `100%` / **`0.071`** / **`1.54°`** / **`0.894`** / **`5.5°`** | `100%` / `0.078` / `1.96°` / `0.892` / `6.6°` | `0.183` / `1.95°` / `0.909` / `13.8°` |
+| `low_friction` (`μ=0.45`) | `100%` / **`0.051`** / **`1.56°`** / `0.617` / **`5.8°`** | `100%` / `0.056` / `1.88°` / `0.650` / `6.6°` | `0.183` / `2.04°` / `0.428` / `15.8°` |
+| `payload_2p5kg` (+2.5 kg) | `100%` / **`0.058`** / **`1.44°`** / `0.551` / **`7.0°`** | `100%` / `0.061` / `1.79°` / `0.584` / `8.1°` | `0.160` / `2.10°` / `0.407` / `10.5°` |
+| `sensor_bias` (q + IMU) | `100%` / **`0.057`** / **`1.56°`** / `0.645` / **`6.1°`** | `100%` / `0.060` / `1.89°` / `0.687` / `6.5°` | `0.176` / `2.78°` / `0.416` / `12.2°` |
+| `push_disturb` (±0.4 m/s) | `100%` / **`0.059`** / **`2.03°`** / `0.645` / **`8.5°`** | `100%` / `0.061` / `2.20°` / `0.682` / `8.2°` | `0.162` / `2.46°` / `0.434` / `13.3°` |
+| **`combined_real`** | `100%` / **`0.065`** / **`1.65°`** / **`0.776`** / **`5.9°`** | `100%` / `0.072` / `2.09°` / `0.787` / `6.7°` | `0.170` / `2.65°` / `0.778` / `9.8°` |
+
+Peak nominal joint torque utilization dropped from `hip 76% / thigh 94%` (V2.1 Blind) to **`hip 65% / thigh 81% / calf 49%`** (V2.2 Blind), with deterministic 8-step WorldModel parity `err1 = 0.184, err8 = 0.433`.
+
+### Stage 2 V2.2 Blind High-Contrast Keyframe Snapshots, Curves & Artifacts
+
+| Speed Bumps (`hip = 0.8°`, `tilt = 1.5°`) | Sine Waves (`hip = 1.5°`, `tilt = 1.3°`) |
+| :---: | :---: |
+| ![V2.2 Blind Speed Bumps](eval_stage2_v22_blind/frames/speed_bumps.jpg) | ![V2.2 Blind Sine Waves](eval_stage2_v22_blind/frames/sine_waves.jpg) |
+| **Asymmetric Moguls (`tilt = 0.5°`, `h_g = +2.7 cm`)** | **Pivot & Bumps (`tilt = 0.4°`, symmetric stance)** |
+| ![V2.2 Blind Asym Moguls](eval_stage2_v22_blind/frames/asym_moguls.jpg) | ![V2.2 Blind Pivot and Bumps](eval_stage2_v22_blind/frames/pivot_and_bumps.jpg) |
+
+- Evaluation curves, video & JSON diagnostics:
+  - V2.2 Blind undulating: [`eval_stage2_v22_blind/eval_curves.png`](eval_stage2_v22_blind/eval_curves.png) | video: [`eval_stage2_v22_blind/eval_video.mp4`](eval_stage2_v22_blind/eval_video.mp4) | metrics: [`eval_stage2_v22_blind/eval_metrics.json`](eval_stage2_v22_blind/eval_metrics.json)
+  - V2.2 Blind Sim2Real stress JSONs: [`eval_stage2_v22_blind/diag_sim2real.json`](eval_stage2_v22_blind/diag_sim2real.json) (`s=1.0`) | [`eval_stage2_v22_blind/diag_sim2real_s15.json`](eval_stage2_v22_blind/diag_sim2real_s15.json) (`s=1.5`)
+  - V2.2 Blind flat regression: [`eval_stage2_v22_blind_flat/eval_curves.png`](eval_stage2_v22_blind_flat/eval_curves.png) | metrics: [`eval_stage2_v22_blind_flat/eval_metrics.json`](eval_stage2_v22_blind_flat/eval_metrics.json)
+- Training logs & deployment metadata:
+  - [`logs/stage2_v22_blind/train_log.csv`](logs/stage2_v22_blind/train_log.csv) | [`logs/stage2_v22_blind/args.json`](logs/stage2_v22_blind/args.json) | [`logs/stage2_v22_blind/ckpt_007000.json`](logs/stage2_v22_blind/ckpt_007000.json)
+- V2.2 Blind checkpoint & standalone ONNX (`stage2_v22_blind_ckpt_007000.{pt,onnx,json}`): available in **GitHub Releases (`v0.2.2-stage2`)**.
+
+![SuperMimic Go2-W Stage 2 V2.2 Blind Evaluation Curves](eval_stage2_v22_blind/eval_curves.png)
+
+---
+
 ## Stage 2 Milestone (V2.1): Undulating-Terrain Active Suspension & Anti-Splay Alignment
 
 Warm-started from Stage 1 via zero-weight input expansion (`load_warmstart`) and trained for 2,500 iterations (~2.5M env steps, 512 parallel envs, ~8.4 min per model on RTX 5090) on a 64×64 m C¹-blended mixed undulating heightfield (`flat`, `sine waves`, `random smooth rough`, `raised-cosine speed bumps`).
@@ -132,19 +212,24 @@ supermimic_go2w/
 │   ├── env.py              # Isaac Lab 2.3 Go2-W wrapper (200 Hz split hip/thigh/calf DCMotor + wheels)
 │   └── train.py            # SuperMimic Alg. A.1 loop + structured OU explore + collapse guard
 ├── tools/
-│   ├── selftest_cpu.py     # Pure-CPU unit, FK, warm-start & BPTT gradient verification
+│   ├── selftest_cpu.py     # Pure-CPU unit, FK, symmetry, warm-start & BPTT gradient verification
 │   ├── calibrate.py        # Go2-W geometry, standing height & wheel traction check
 │   ├── eval_video.py       # 5-scenario flat/undulating eval, curves & headless Replicator MP4 capture
+│   ├── diag_sim2real.py    # 8-condition Sim2Real stress suite, 3-band az PSD & deterministic WM parity
 │   ├── compare_stage2.py   # Multi-run Stage-2 summary table, bar plots & 2x2 tiled video generator
-│   ├── export_onnx.py      # Standalone Policy -> ONNX + JSON metadata exporter with ORT parity check
+│   ├── export_onnx.py      # Standalone Policy -> ONNX + full deployment JSON metadata exporter
+│   ├── run_stage2_v22.sh   # End-to-end Stage 2 V2.2 Blind (Sim2Real DR) train/eval/stress/ONNX script
 │   ├── run_stage2_v21.sh   # End-to-end Stage 2 V2.1 Scan + Blind training/eval/ONNX script
 │   └── isaac-vkclamp/      # Vulkan implicit layer fixing Isaac Sim 5.1 headless RTX on Driver 595+
+├── eval_stage2_v22_blind/      # Stage 2 V2.2 Blind undulating metrics, stress JSONs, curves, frames & MP4
+├── eval_stage2_v22_blind_flat/ # Stage 2 V2.2 Blind flat-ground regression metrics & curves
 ├── eval_stage2_v21_scan/       # Stage 2 V2.1 Scan undulating metrics, curves, keyframes & MP4
 ├── eval_stage2_v21_blind/      # Stage 2 V2.1 Blind undulating metrics, curves & MP4
 ├── eval_stage2_v21_scan_flat/  # Stage 2 V2.1 Scan flat-ground regression metrics & curves
 ├── eval_stage2_v21_blind_flat/ # Stage 2 V2.1 Blind flat-ground regression metrics & curves
 ├── eval_stage1_v2/             # Stage 1 SuperMimic metrics, plots, and MP4
 ├── eval_baseline_openloop/     # Stage 1 open-loop baseline metrics, plots, and MP4
+├── logs/stage2_v22_blind/      # Stage 2 V2.2 Blind args.json, train_log.csv & deployment ckpt_007000.json
 ├── logs/stage2_v21_scan/       # Stage 2 V2.1 Scan args.json & train_log.csv
 ├── logs/stage2_v21_blind/      # Stage 2 V2.1 Blind args.json & train_log.csv
 └── logs/stage1_flat_v2/        # Stage 1 args.json & train_log.csv
@@ -170,18 +255,23 @@ python supermimic_go2w/train.py \
   --actor_ramp_iters 200 --lr_decay_iters 2000 --compile 1 \
   --log_dir logs/stage1_flat_run
 
-# 4. Stage 2 V2.1 undulating-terrain active suspension (Scan + Blind + Eval + ONNX)
-bash tools/run_stage2_v21.sh
+# 4. Stage 2 V2.2 Blind (Full Sim2Real DR + Eval + 8-Condition Stress Test + ONNX)
+bash tools/run_stage2_v22.sh
 
-# 5. Evaluate a checkpoint on undulating terrain with headless MP4 capture
+# 5. Run 8-condition Sim2Real stress diagnostic on any checkpoint
+python tools/diag_sim2real.py --headless --terrain eval_stage2 --terrain_scale 1.0 \
+  --ckpt logs/stage2_v22_blind/ckpt_007000.pt \
+  --out_json eval_stage2_v22_blind/diag_sim2real.json
+
+# 6. Evaluate a checkpoint on undulating terrain with high-contrast headless MP4 capture
 python tools/eval_video.py \
   --headless --enable_cameras --terrain eval_stage2 --video 1 \
-  --label "Stage-2 V2.1 Scan" \
-  --ckpt logs/stage2_v21_scan/ckpt_002500.pt \
-  --out_dir eval_stage2_v21_scan
+  --label "Stage-2 V2.2 Blind" \
+  --ckpt logs/stage2_v22_blind/ckpt_007000.pt \
+  --out_dir eval_stage2_v22_blind
 
-# 6. Export trained policy to standalone ONNX + deployment JSON
-python tools/export_onnx.py --ckpt logs/stage2_v21_scan/ckpt_002500.pt
+# 7. Export trained policy to standalone ONNX + deployment JSON
+python tools/export_onnx.py --ckpt logs/stage2_v22_blind/ckpt_007000.pt
 ```
 
 ---
@@ -198,7 +288,9 @@ On NVIDIA Driver 595.x (`595.99.02`) + RTX 5090, Isaac Sim 5.1 headless renderin
 
 - [x] **Stage 1**: Flat-ground variable velocity & steering with smooth back-center acceleration minimization (`v0.1.0-stage1`).
 - [x] **Stage 2 (V2.1)**: Undulating-terrain active suspension (`HeightfieldTerrain` + `smooth_height` + 7×5 `relief`), official Go2-W URDF actuator alignment, Plan A anti-splay hip control, differentiable 4-wheel FK regularizers, and ONNX export (`v0.2.1-stage2`).
-- [ ] **Stage 3**: Onboard RGB-D visual servoing and whole-body 6-DoF pose control.
+- [x] **Stage 2 (V2.2 Blind)**: High-contrast terrain/lighting, 8-condition Sim2Real stress diagnostics, full Sim2Real DR (`friction`, `mass+inertia`, `CoM`, `kp/kd`, `0–15 ms` sub-step latency, sensor biases, pushes, ZOH joystick goals), `WorldModel(use_prev_action=True)`, L/R leg symmetry, and standalone ONNX + deployment JSON (`v0.2.2-stage2`).
+- [ ] **Stage 2.5**: MuJoCo Sim2Sim closed-loop ONNX verification & real Go2-W hardware deployment.
+- [ ] **Stage 3**: Fixed-object nose-tip touching & whole-body 6-DoF pose control on top of the smooth-back base.
 
 ## Acknowledgments
 

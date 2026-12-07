@@ -53,7 +53,7 @@ from supermimic_go2w.command import CMD_DIM, CommandLib  # noqa: E402
 from supermimic_go2w.env import Go2WSim, make_sim_cfg, make_world  # noqa: E402
 from supermimic_go2w.mdp import MDP, RewardCfg  # noqa: E402
 from supermimic_go2w.networks import Policy  # noqa: E402
-from supermimic_go2w.spec import ACTION_SCALE_HIP, ACTION_SCALE_WHEEL, CONTROL_DT, build_spec  # noqa: E402
+from supermimic_go2w.spec import ACTION_SCALE_HIP, ACTION_SCALE_WHEEL, CONTROL_DT, KD_HIP, KP_HIP, build_spec  # noqa: E402
 from supermimic_go2w.terrain import TERRAIN_DIM, build_terrain  # noqa: E402
 
 
@@ -122,19 +122,21 @@ def main() -> None:
     terrain = build_terrain(args.terrain, device=dev, scale=args.terrain_scale)
     if terrain is not None:
         print(f"[eval] {terrain.describe()}", flush=True)
-    sim_cfg = make_sim_cfg(dev, friction=args.friction)
-    sim, scene, robot = make_world(sim_cfg, num_envs=1, env_spacing=3.0, friction=args.friction, terrain=terrain)
-
-    lim = _t(robot.data.joint_pos_limits)
-    qd_lim = _t(robot.data.joint_vel_limits)
-    default_q = _t(robot.data.default_joint_pos)[0].clone()
-
     ck = None
     hip_scale = ACTION_SCALE_HIP
+    kp_hip = KP_HIP
+    kd_hip = KD_HIP
+    use_armature = True
     if args.ckpt is not None:
         ck = torch.load(args.ckpt, map_location=dev, weights_only=False)
         z_stand = float(args.z_stand if args.z_stand is not None else ck.get("z_stand", 0.40))
         z_reset = float(ck.get("args", {}).get("z_reset", 0.42))
+        if "kp_hip" in ck:
+            kp_hip = float(ck["kp_hip"])
+        elif "spec" in ck and "leg_kp" in ck["spec"] and ck["spec"].get("hip_local_idx"):
+            kp_hip = float(ck["spec"]["leg_kp"][ck["spec"]["hip_local_idx"][0]])
+        kd_hip = float(ck.get("kd_hip", KD_HIP))
+        use_armature = bool(ck.get("use_armature", False))
         if "args" in ck and "hip_action_scale" in ck["args"]:
             hip_scale = float(ck["args"]["hip_action_scale"])
         elif "spec" in ck and "leg_action_scales" in ck["spec"]:
@@ -150,11 +152,29 @@ def main() -> None:
         z_stand = float(args.z_stand if args.z_stand is not None else 0.40)
         z_reset = 0.42
 
+    sim_cfg = make_sim_cfg(dev, friction=args.friction)
+    sim, scene, robot = make_world(
+        sim_cfg,
+        num_envs=1,
+        env_spacing=3.0,
+        friction=args.friction,
+        terrain=terrain,
+        kp_hip=kp_hip,
+        kd_hip=kd_hip,
+        use_armature=use_armature,
+    )
+
+    lim = _t(robot.data.joint_pos_limits)
+    qd_lim = _t(robot.data.joint_vel_limits)
+    default_q = _t(robot.data.default_joint_pos)[0].clone()
+
     spec = build_spec(
         robot.joint_names,
         q_lo=lim[0, :, 0].clone(),
         q_hi=lim[0, :, 1].clone(),
         hip_action_scale=hip_scale,
+        kp_hip=kp_hip,
+        kd_hip=kd_hip,
     )
 
     if args.terrain == "eval_stage2":
@@ -195,7 +215,8 @@ def main() -> None:
         pi.load_state_dict(ck["pi"])
         pi.eval()
         print(
-            f"[eval] loaded ckpt {args.ckpt} (it={ck.get('iteration')}, K={K}, hist={Hh}, scan_dim={scan_dim}, hip_scale={hip_scale:.2f})",
+            f"[eval] loaded ckpt {args.ckpt} (it={ck.get('iteration')}, K={K}, hist={Hh}, scan_dim={scan_dim}, "
+            f"hip_scale={hip_scale:.2f}, kp_hip={kp_hip:.1f}, armature={use_armature})",
             flush=True,
         )
     else:
@@ -224,8 +245,8 @@ def main() -> None:
         obs_hist = None
 
         vx_list, vx_cmd_list, wz_list, wz_cmd_list, z_list, h_g_list, h_sm_list = [], [], [], [], [], [], []
-        ab_list, ab_err_list, jerk_list, tilt_list, leg_dev_list, hip_dev_list, hip_max_list, wlift_list = (
-            [], [], [], [], [], [], [], [],
+        ab_list, ab_err_list, jerk_list, tilt_list, leg_dev_list, leg_sym_list, hip_dev_list, hip_max_list, wlift_list, da2_list = (
+            [], [], [], [], [], [], [], [], [], [],
         )
         failed = False
 
@@ -274,9 +295,11 @@ def main() -> None:
             a_err = a_back - acc_ref
             jerk_v = float(out["terms"]["jerk_norm"][0])
             leg_dev_deg = math.degrees(float(out["terms"]["leg_dev_rms"][0]))
+            leg_sym_deg = math.degrees(float(out["terms"]["leg_sym_rms"][0])) if "leg_sym_rms" in out["terms"] else 0.0
             hip_dev_deg = math.degrees(float(out["terms"]["hip_dev_rms"][0]))
             hip_max_deg = math.degrees(float(out["terms"]["hip_dev_max"][0]))
             wlift_cm = 100.0 * float(out["terms"]["wheel_lift_m"][0])
+            da2_v = float(out["terms"]["da2_norm"][0]) if "da2_norm" in out["terms"] else 0.0
 
             vx_list.append(v_fwd)
             vx_cmd_list.append(float(cur_cmd[0, 0]))
@@ -290,9 +313,11 @@ def main() -> None:
             jerk_list.append(jerk_v)
             tilt_list.append(tilt_deg)
             leg_dev_list.append(leg_dev_deg)
+            leg_sym_list.append(leg_sym_deg)
             hip_dev_list.append(hip_dev_deg)
             hip_max_list.append(hip_max_deg)
             wlift_list.append(wlift_cm)
+            da2_list.append(da2_v)
             if bool(out["term"][0]):
                 failed = True
 
@@ -340,9 +365,11 @@ def main() -> None:
             "a_back_p95": float(np.percentile(np.linalg.norm(ab_arr, axis=-1), 95)),
             "jerk_rms": float(np.sqrt(np.mean(jerk_arr**2))),
             "leg_dev_rms_deg": float(np.sqrt(np.mean(leg_dev_arr**2))),
+            "leg_sym_rms_deg": float(np.sqrt(np.mean(np.square(leg_sym_list)))) if leg_sym_list else 0.0,
             "hip_dev_rms_deg": float(np.sqrt(np.mean(hip_dev_arr**2))),
             "hip_dev_max_deg": float(np.max(hip_max_arr)),
             "wheel_lift_cm": float(np.mean(wlift_arr)),
+            "da2_rms": float(np.sqrt(np.mean(np.square(da2_list)))) if da2_list else 0.0,
             "survived": not failed,
         }
         summary[cname] = metrics
@@ -357,7 +384,7 @@ def main() -> None:
             f"a_back_rms={metrics['a_back_rms']:.3f} az_rms={metrics['a_back_z_rms']:.3f} "
             f"p95={metrics['a_back_p95']:.2f} | tilt={metrics['tilt_rms_deg']:.2f}deg | "
             f"hip={metrics['hip_dev_rms_deg']:.2f}deg (max {metrics['hip_dev_max_deg']:.1f}deg) | "
-            f"leg={metrics['leg_dev_rms_deg']:.1f}deg | surv={metrics['survived']}",
+            f"leg={metrics['leg_dev_rms_deg']:.1f}deg (sym {metrics['leg_sym_rms_deg']:.1f}deg) | surv={metrics['survived']}",
             flush=True,
         )
 

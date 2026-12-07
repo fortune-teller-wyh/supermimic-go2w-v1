@@ -13,28 +13,33 @@ SIM_DT = 0.005
 DECIMATION = 4
 CONTROL_DT = SIM_DT * DECIMATION  # 0.02 s
 
-# Actuator parameters aligned with official unitree_ros go2w_description.urdf:
-#   hip:   stiff lateral PD (KP=50, KD=1.2) to counter ~5.4 Nm wheel-offset gravity sag & prevent splay;
-#          effort=23.7 Nm, vel=30.1 rad/s
-#   thigh: compliant suspension PD (KP=25, KD=0.5) for low vertical shock transmissibility;
-#          effort=23.7 Nm, vel=30.1 rad/s
+# Actuator parameters aligned with official unitree_ros go2w_description.urdf (V2.2):
+#   hip:   firm lateral PD (KP=40, KD=1.2) to counter ~5.4 Nm gravity sag while keeping healthy
+#          phase margin under real 10-20 ms control latency; effort=23.7 Nm, vel=30.1 rad/s
+#   thigh: compliant suspension PD (KP=25, KD=0.5); effort=23.7 Nm, vel=30.1 rad/s
 #   calf:  compliant suspension PD (KP=25, KD=0.5) with true official URDF knee effort ceiling
-#          (effort=35.55 Nm, vel=20.07 rad/s) so active suspension never saturates or transmits hard shocks
+#          (effort=35.55 Nm, vel=20.07 rad/s) so active suspension never saturates or transmits shocks
 #   wheels: effort=23.7 Nm, vel=30.1 rad/s (velocity controlled)
-KP_HIP = 50.0
+# Note on armature: official URDF wheel colliders are faceted DAE meshes (wheel iyy=0.0012 kg*m^2);
+# large synthetic armature (0.01-0.02) amplifies 20-25 Hz wheel-facet impacts into the chassis,
+# so armature stays 0.0 (matching robot_lab UNITREE_GO2W_CFG) with light joint friction (0.01/0.005).
+KP_HIP = 40.0
 KD_HIP = 1.2
 EFFORT_LIMIT_HIP = 23.7
 VEL_LIMIT_HIP = 30.1
+ARMATURE_HIP = 0.0
 
 KP_THIGH = 25.0
 KD_THIGH = 0.5
 EFFORT_LIMIT_THIGH = 23.7
 VEL_LIMIT_THIGH = 30.1
+ARMATURE_THIGH = 0.0
 
 KP_CALF = 25.0
 KD_CALF = 0.5
 EFFORT_LIMIT_CALF = 35.55
 VEL_LIMIT_CALF = 20.07
+ARMATURE_CALF = 0.0
 
 # Legacy scalar aliases kept for backward compatibility
 KP_LEG = KP_THIGH
@@ -45,6 +50,9 @@ VEL_LIMIT_LEG = VEL_LIMIT_THIGH
 KD_WHEEL = 0.5
 EFFORT_LIMIT_WHEEL = 23.7
 WHEEL_VEL_LIMIT = 30.1
+ARMATURE_WHEEL = 0.0
+JOINT_FRICTION_LEG = 0.01
+JOINT_FRICTION_WHEEL = 0.005
 
 # Action scaling (V2.1 Plan A): compact hip authority (+/-0.30 rad max) paired with KP_HIP=50
 # lets the policy cancel gravity sag effortlessly (~0.10 rad) without saturating or splaying sideways,
@@ -180,8 +188,17 @@ class RobotSpec:
             "sim_dt": float(self.sim_dt),
             "decimation": int(self.decimation),
             "control_dt": float(self.control_dt),
+            "action_scale_wheel": float(ACTION_SCALE_WHEEL),
+            "kd_wheel": float(KD_WHEEL),
+            "effort_limit_wheel": float(EFFORT_LIMIT_WHEEL),
             "wheel_vel_limit": float(self.wheel_vel_limit),
             "action_clip": float(self.action_clip),
+            "armature": {
+                "hip": float(ARMATURE_HIP),
+                "thigh": float(ARMATURE_THIGH),
+                "calf": float(ARMATURE_CALF),
+                "wheel": float(ARMATURE_WHEEL),
+            },
         }
 
 
@@ -196,6 +213,8 @@ def build_spec(
     back_offset: tuple[float, float, float] = DEFAULT_BACK_OFFSET,
     hip_action_scale: float = ACTION_SCALE_HIP,
     leg_action_scale: float = ACTION_SCALE_LEG,
+    kp_hip: float = KP_HIP,
+    kd_hip: float = KD_HIP,
 ) -> RobotSpec:
     """Build RobotSpec directly from the articulation's runtime `joint_names`."""
     names = [str(n) for n in joint_names]
@@ -221,8 +240,8 @@ def build_spec(
         if "_hip_" in n:
             hip_local.append(loc)
             leg_scales.append(float(hip_action_scale))
-            leg_kp.append(KP_HIP)
-            leg_kd.append(KD_HIP)
+            leg_kp.append(float(kp_hip))
+            leg_kd.append(float(kd_hip))
             leg_effort.append(EFFORT_LIMIT_HIP)
         elif "_thigh_" in n:
             thigh_local.append(loc)

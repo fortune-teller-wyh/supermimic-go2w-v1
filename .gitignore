@@ -29,6 +29,11 @@ logs/stage2_v21_scan/*
 logs/stage2_v21_blind/*
 !logs/stage2_v21_blind/args.json
 !logs/stage2_v21_blind/train_log.csv
+!logs/stage2_v22_blind/
+logs/stage2_v22_blind/*
+!logs/stage2_v22_blind/args.json
+!logs/stage2_v22_blind/train_log.csv
+!logs/stage2_v22_blind/ckpt_007000.json
 
 # Misc OS / editor files
 .DS_Store

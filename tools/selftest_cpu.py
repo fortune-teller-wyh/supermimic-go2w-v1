@@ -367,6 +367,91 @@ def test_stage2_terrain_and_warmstart() -> None:
     print(f"[PASS] stage2_terrain_and_warmstart (mesh_err={max_err:.2e}, scan_grad={scan_grad:.3e})")
 
 
+def test_v22_latency_wm_and_action_acc() -> None:
+    """Verify V2.2 mixed_v22 terrain, XI_DIM=8, prev-action latency WM gradients, action_acc, and sensor bias."""
+    torch.manual_seed(22)
+    t_v22 = build_terrain("mixed_v22", device="cpu", scale=1.0, seed=0)
+    assert t_v22 is not None
+    mesh = t_v22.to_trimesh()
+    verts = torch.from_numpy(mesh.vertices.copy()).float()
+    faces = torch.from_numpy(mesh.faces.copy()).long()
+    sample_f = faces[:: max(len(faces) // 256, 1)]
+    bary = torch.tensor([0.2, 0.3, 0.5], dtype=torch.float32)
+    pts = bary[0] * verts[sample_f[:, 0]] + bary[1] * verts[sample_f[:, 1]] + bary[2] * verts[sample_f[:, 2]]
+    err_v22 = float((t_v22.height(pts[:, :2]) - pts[:, 2]).abs().max())
+    assert err_v22 < 1e-5, f"mixed_v22 mesh mismatch: {err_v22}"
+
+    # Verify normalize_xi supports both 4-dim legacy and 8-dim V2.2
+    xi4 = torch.tensor([[0.8, 0.0, 0.0, 0.0]])
+    xi8 = torch.tensor([[0.8, 0.0, 0.0, 0.0, 1.0, 0.5, 1.0, 1.0]])
+    assert normalize_xi(xi4).abs().max().item() < 1e-6
+    assert normalize_xi(xi8).abs().max().item() < 1e-6
+
+    spec = build_spec(CANONICAL_JOINTS)
+    default_q = default_joint_pos_for_names(CANONICAL_JOINTS, "cpu")
+    cmd = CommandLib.eval_suite(0.40, "cpu")
+    mdp = MDP(spec, cmd, default_q=default_q, cfg=RewardCfg(w_action_rate=-0.15, w_action_acc=-0.08))
+    assert mdp.xi_dim == 8
+
+    # Sensor bias preserves unit gravity vector
+    S0 = (
+        torch.tensor([[0.0, 0.0, 0.40]]),
+        torch.eye(3).unsqueeze(0),
+        torch.zeros(1, 3),
+        torch.zeros(1, 3),
+        mdp.default_q_leg.unsqueeze(0),
+        torch.zeros(1, 16),
+    )
+    o = mdp.obs(S0, torch.zeros(1, 16))
+    o_b = mdp.add_obs_bias(
+        o.unsqueeze(1).repeat(1, 4, 1),
+        q_bias=torch.full((1, 12), 0.02),
+        g_bias=torch.tensor([[0.02, -0.02, 0.0]]),
+        w_bias=torch.tensor([[0.05, 0.0, -0.03]]),
+    )
+    g_norm = o_b[..., 31:34].norm(dim=-1)
+    assert torch.allclose(g_norm, torch.ones_like(g_norm), atol=1e-5), g_norm
+
+    # Second-order action smoothness penalizes zig-zag far more than smooth linear ramp
+    f0 = torch.tensor([0], dtype=torch.long)
+    a_zig = torch.full((1, 16), 0.2)
+    a_prev_zig = torch.full((1, 16), -0.2)
+    a_prev2_zig = torch.full((1, 16), 0.2)
+    _, _, t_zig = mdp.reward(S0, S0, f0, a_zig, a_prev_zig, a_prev2=a_prev2_zig, terms=True)
+
+    a_lin = torch.full((1, 16), 0.2)
+    a_prev_lin = torch.full((1, 16), 0.1)
+    a_prev2_lin = torch.full((1, 16), 0.0)
+    _, _, t_lin = mdp.reward(S0, S0, f0, a_lin, a_prev_lin, a_prev2=a_prev2_lin, terms=True)
+    assert abs(float(t_lin["act_acc_pen"])) < 1e-6 and float(t_zig["act_acc_pen"]) < -0.01
+
+    # L/R leg symmetry penalty penalizes scissor-leg FL/FR asymmetry much more than equal-L2 symmetric flex
+    q_sym = mdp.default_q_leg.unsqueeze(0).clone()
+    q_sym[0, mdp._fk_thigh[0]] += 0.20  # FL forward
+    q_sym[0, mdp._fk_thigh[1]] += 0.20  # FR forward (symmetric)
+    q_scis = mdp.default_q_leg.unsqueeze(0).clone()
+    q_scis[0, mdp._fk_thigh[0]] += 0.20  # FL forward
+    q_scis[0, mdp._fk_thigh[1]] -= 0.20  # FR backward (scissor!)
+    S_sym = (S0[0], S0[1], S0[2], S0[3], q_sym, S0[5])
+    S_scis = (S0[0], S0[1], S0[2], S0[3], q_scis, S0[5])
+    r_sym, _, t_sym = mdp.reward(S0, S_sym, f0, torch.zeros(1, 16), torch.zeros(1, 16), terms=True)
+    r_scis, _, t_scis = mdp.reward(S0, S_scis, f0, torch.zeros(1, 16), torch.zeros(1, 16), terms=True)
+    assert float(t_sym["leg_sym_rms"]) < 1e-5 and float(t_scis["leg_sym_rms"]) > 0.15
+    assert float(r_scis) < float(r_sym) - 1.5e-3, f"Scissor legs should be penalized more than symmetric flex: {r_scis} vs {r_sym}"
+
+    # WorldModel(use_prev_action=True) propagates gradient from S2 back to a0 via a_prev
+    wm = WorldModel(mdp.inv_dim, spec.na, mdp.xi_dim, mdp.wm_out_dim, hidden=(64, 64), use_prev_action=True)
+    with torch.no_grad():
+        wm.net[-1].weight.normal_(0.0, 0.05)
+    a0 = torch.randn(1, 16, requires_grad=True)
+    a1 = torch.randn(1, 16)
+    S1 = wm.step(S0, a0, normalize_xi(xi8), a_prev=torch.zeros_like(a0))
+    S2 = wm.step(tuple(t.detach() for t in S1), a1, normalize_xi(xi8), a_prev=a0)
+    S2[0].sum().backward()
+    assert a0.grad is not None and float(a0.grad.abs().sum()) > 1e-6
+    print(f"[PASS] v22_latency_wm_and_action_acc (mesh_err={err_v22:.2e}, zig_pen={float(t_zig['act_acc_pen']):.4f})")
+
+
 if __name__ == "__main__":
     test_rotations()
     test_back_acceleration_physics()
@@ -374,4 +459,5 @@ if __name__ == "__main__":
     test_v21_anti_splay_and_wheel_fk()
     test_wm_bptt_and_buffer()
     test_stage2_terrain_and_warmstart()
+    test_v22_latency_wm_and_action_acc()
     print("ALL CPU SELFTESTS PASSED.")

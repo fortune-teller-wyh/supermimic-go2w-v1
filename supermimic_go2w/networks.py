@@ -67,7 +67,7 @@ def run_mlp(net: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 
 class WorldModel(nn.Module):
-    """Deterministic dynamics model s_{t+1} = f(s_t, a_t, xi [, relief]) predicting local deltas."""
+    """Deterministic dynamics model s_{t+1} = f(s_t, a_t [, a_{t-1}], xi [, relief]) predicting local deltas."""
 
     def __init__(
         self,
@@ -77,13 +77,16 @@ class WorldModel(nn.Module):
         out_dim: int,
         hidden: Sequence[int] = (1024, 1024, 1024),
         terrain_dim: int = 0,
+        use_prev_action: bool = True,
     ):
         super().__init__()
         self.inv_dim = inv_dim
         self.act_dim = act_dim
         self.xi_dim = xi_dim
         self.terrain_dim = terrain_dim
-        self.in_dim = inv_dim + act_dim + xi_dim + terrain_dim
+        self.use_prev_action = bool(use_prev_action)
+        self.prev_act_dim = act_dim if self.use_prev_action else 0
+        self.in_dim = inv_dim + act_dim + self.prev_act_dim + xi_dim + terrain_dim
         self.out_dim = out_dim
         self.net = mlp(self.in_dim, hidden, out_dim, act=nn.SiLU, layer_norm=True)
         nn.init.zeros_(self.net[-1].weight)
@@ -98,10 +101,14 @@ class WorldModel(nn.Module):
         xi_n: torch.Tensor,
         relief: torch.Tensor | None = None,
         h_ground: torch.Tensor | None = None,
+        a_prev: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from .mdp import invariant_features
 
-        parts = [invariant_features(S, h_ground=h_ground), a, xi_n]
+        parts = [invariant_features(S, h_ground=h_ground), a]
+        if self.use_prev_action:
+            parts.append(a_prev if a_prev is not None else torch.zeros_like(a))
+        parts.append(xi_n)
         if relief is not None and self.terrain_dim > 0:
             parts.append(relief)
         return torch.cat(parts, dim=-1)
@@ -132,9 +139,13 @@ class WorldModel(nn.Module):
         xi_n: torch.Tensor,
         relief: torch.Tensor | None = None,
         h_ground: torch.Tensor | None = None,
+        a_prev: torch.Tensor | None = None,
     ):
         p, R, v, w, q, qd = S
-        y = run_mlp(self.net, self.in_norm(self.inputs(S, a, xi_n, relief=relief, h_ground=h_ground)))
+        y = run_mlp(
+            self.net,
+            self.in_norm(self.inputs(S, a, xi_n, relief=relief, h_ground=h_ground, a_prev=a_prev)),
+        )
         d = y * self.out_norm.std() + self.out_norm.mean
         H = yaw_mat(R)
         dp, dth, dv, dw, dq, dqd = d.split((3, 3, 3, 3, q.shape[-1], qd.shape[-1]), dim=-1)
