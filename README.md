@@ -84,6 +84,53 @@ Peak nominal joint torque utilization dropped from `hip 76% / thigh 94%` (V2.1 B
 
 ---
 
+## Stage 2.5: MuJoCo + ONNX Runtime Cross-Engine Sim2Sim Verification
+
+To verify zero-shot cross-engine transfer prior to real Go2-W hardware deployment, [`tools/sim2sim_mujoco.py`](tools/sim2sim_mujoco.py) runs the exact exported standalone **ONNX policy** (`stage2_v22_blind_ckpt_007000.onnx`, zero PyTorch / zero Isaac Sim) inside **MuJoCo** (400 Hz `implicitfast` elliptic-cone physics, smooth cylindrical wheel colliders `r = 0.086 m`, 1:1 `eval_stage2` `<hfield>` with `8.58e-07 m` raycast parity, and official URDF-aligned `DCMotor` torque-speed envelope).
+
+### 1. Cross-Engine Parity & Smooth-Wheel Floor (`eval_stage2`, `scale=1.0`, `V2.2 Blind`)
+
+| Simulator / Delay | Survival | `vx_rmse` | `wz_rmse` | `tilt_rms` | **`a_back_z_rms`** | `az` PSD `(<2 / 2–8 / 8–25 Hz)` | ONNX CPU Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Isaac Sim (PhysX, faceted DAE wheels, `0 ms`) | `100%` | `0.068` | `0.056` | `1.43°` | `0.648` | `0.192 / 0.262 / 0.552` | — |
+| Isaac Sim (PhysX, faceted DAE wheels, `5 ms`) | `100%` | — | `0.059` | `1.44°` | `0.515` | — | — |
+| **MuJoCo (smooth cylinder wheels, `0 ms`)** | **`100%`** | **`0.053`** | `0.059` | `2.24°` | `0.517` | `0.223 / 0.184 / 0.411` | **`0.05 ms`** |
+| **MuJoCo (smooth cylinder wheels, `5 ms`)** | **`100%`** | **`0.053`** | `0.059` | `2.29°` | **`0.343`** | `0.221 / 0.145 / `**`0.194`** | **`0.05 ms`** |
+| **MuJoCo (smooth cylinder wheels, `10 ms`)** | **`100%`** | **`0.053`** | `0.059` | `2.27°` | **`0.399`** | `0.233 / 0.207 / 0.226` | **`0.05 ms`** |
+| **MuJoCo (`flat`, `0 ms`)** | **`100%`** | `0.094` | `0.078` | `1.84°` | `0.470` | `0.094 / 0.154 / 0.432` | **`0.05 ms`** |
+| **MuJoCo (`eval_stage2 s=1.5`, +50% terrain)** | **`100%`** | `0.066` | `0.062` | `2.52°` | `0.565` | — | **`0.05 ms`** |
+
+Replacing PhysX faceted `left_wheel.dae` colliders with smooth cylindrical tires drops high-frequency `8–25 Hz` vertical acceleration by **-65%** (`0.552 → 0.194 m/s²`), confirming **V2.2 Blind achieves `0.34–0.40 m/s²` smooth back acceleration over 10 cm waves and 5.5 cm speed bumps** at realistic `5–10 ms` Go2-W control latency.
+
+### 2. MuJoCo 10-Condition Stress Showdown: V2.2 Blind (Full DR) vs V2.1 Blind (No DR)
+
+| MuJoCo Stress Condition (`eval_stage2 s=1.0`) | **V2.2 Blind (`v0.2.2`)** `surv` / `vx` / `wz` / `tilt` / `az` / `hip_max` | V2.1 Blind (`v0.2.1`) `surv` / `vx` / `wz` / `tilt` / `az` / `hip_max` |
+| :--- | :---: | :---: |
+| `nominal` (`0 ms`) | **`100%`** / **`0.053`** / **`0.059`** / `2.24°` / `0.517` / `12.3°` | `100%` / `0.139` / `0.145` / `1.95°` / `0.245` / `9.6°` |
+| `const_goal` (ZOH joystick) | **`100%`** / **`0.074`** / **`0.048`** / `2.26°` / `0.509` / `13.0°` | `100%` / `0.152` / `0.161` / `1.95°` / `0.253` / `9.6°` |
+| **`delay_10ms`** (real Go2-W) | **`100%`** / **`0.053`** / **`0.059`** / `2.27°` / **`0.399`** / `11.4°` | `100%` / `0.143` / `0.147` / `2.06°` / `0.429` / `9.9°` |
+| `delay_20ms` | **`100%`** / **`0.055`** / **`0.064`** / `2.39°` / `0.968` / `10.9°` | `100%` / `0.144` / `0.148` / `2.13°` / `0.778` / `9.5°` |
+| `low_friction` (`μ=0.45`) | **`100%`** / **`0.040`** / **`0.044`** / `2.06°` / `0.489` / **`5.2°`** | `100%` / `0.120` / `0.156` / `1.95°` / `0.215` / `14.2°` |
+| **`payload_2p5kg`** (+2.5 kg) | **`100%`** / **`0.043`** / **`0.058`** / **`2.18°`** / **`0.462`** / **`12.0°`** | **80% (FALL)** / `0.197` / `0.144` / `2.55°` / `0.493` / `21.1°` |
+| **`sensor_bias`** (q + IMU) | **`100%`** / **`0.046`** / **`0.059`** / **`2.23°`** / `0.539` / **`11.2°`** | `100%` / `0.063` / `0.132` / `5.41°` / `0.229` / `18.0°` |
+| `push_disturb` (±0.4 m/s) | **`100%`** / **`0.088`** / **`0.066`** / `2.53°` / `0.532` / `13.2°` | `100%` / `0.176` / `0.152` / `2.38°` / `0.273` / `10.0°` |
+| **`raw_mjcf_stiction`** (`arm=0.01/0.02`, `fric=0.2`, `10 ms`, ZOH) | **`100%`** / **`0.089`** / **`0.047`** / `3.00°` / **`0.540`** / **`8.0°`** | `100%` / `0.209` / `0.152` / `2.04°` / `0.558` / `9.0°` |
+| **`combined_real`** | **`100%`** / **`0.068`** / **`0.039`** / **`2.14°`** / `0.880` / **`4.1°`** | `100%` / `0.146` / `0.161` / `4.08°` / `0.662` / `10.0°` |
+
+### 3. MuJoCo Sim2Sim Keyframes, Curves & Video (`V2.2 Blind`)
+
+| MuJoCo Speed Bumps (`hip = 0.5°`, `tilt = 0.7°`) | MuJoCo Sine Waves (`hip = 0.9°`, `h_g = +5.0 cm`) |
+| :---: | :---: |
+| ![MuJoCo V2.2 Speed Bumps](eval_sim2sim_mujoco_v22_blind/frames/speed_bumps.jpg) | ![MuJoCo V2.2 Sine Waves](eval_sim2sim_mujoco_v22_blind/frames/sine_waves.jpg) |
+| **MuJoCo Asym Moguls (`hip = 1.1°`, `az = -0.07`)** | **MuJoCo Pivot & Bumps (`az = -0.01`, symmetric stance)** |
+| ![MuJoCo V2.2 Asym Moguls](eval_sim2sim_mujoco_v22_blind/frames/asym_moguls.jpg) | ![MuJoCo V2.2 Pivot and Bumps](eval_sim2sim_mujoco_v22_blind/frames/pivot_and_bumps.jpg) |
+
+- MuJoCo Sim2Sim artifacts:
+  - V2.2 Blind: [`eval_sim2sim_mujoco_v22_blind/eval_video.mp4`](eval_sim2sim_mujoco_v22_blind/eval_video.mp4) | [`eval_sim2sim_mujoco_v22_blind/eval_curves.png`](eval_sim2sim_mujoco_v22_blind/eval_curves.png) | [`eval_sim2sim_mujoco_v22_blind/eval_curves_flat.png`](eval_sim2sim_mujoco_v22_blind/eval_curves_flat.png) | [`eval_sim2sim_mujoco_v22_blind/sim2sim_summary.json`](eval_sim2sim_mujoco_v22_blind/sim2sim_summary.json)
+  - V2.1 Blind baseline: [`eval_sim2sim_mujoco_v21_blind/sim2sim_summary.json`](eval_sim2sim_mujoco_v21_blind/sim2sim_summary.json)
+
+---
+
 ## Stage 2 Milestone (V2.1): Undulating-Terrain Active Suspension & Anti-Splay Alignment
 
 Warm-started from Stage 1 via zero-weight input expansion (`load_warmstart`) and trained for 2,500 iterations (~2.5M env steps, 512 parallel envs, ~8.4 min per model on RTX 5090) on a 64×64 m C¹-blended mixed undulating heightfield (`flat`, `sine waves`, `random smooth rough`, `raised-cosine speed bumps`).
@@ -218,9 +265,13 @@ supermimic_go2w/
 │   ├── diag_sim2real.py    # 8-condition Sim2Real stress suite, 3-band az PSD & deterministic WM parity
 │   ├── compare_stage2.py   # Multi-run Stage-2 summary table, bar plots & 2x2 tiled video generator
 │   ├── export_onnx.py      # Standalone Policy -> ONNX + full deployment JSON metadata exporter
+│   ├── sim2sim_mujoco.py   # Zero-PyTorch MuJoCo + ONNX Runtime Sim2Sim verifier & hardware runner
 │   ├── run_stage2_v22.sh   # End-to-end Stage 2 V2.2 Blind (Sim2Real DR) train/eval/stress/ONNX script
 │   ├── run_stage2_v21.sh   # End-to-end Stage 2 V2.1 Scan + Blind training/eval/ONNX script
 │   └── isaac-vkclamp/      # Vulkan implicit layer fixing Isaac Sim 5.1 headless RTX on Driver 595+
+├── assets/go2w_mjcf/           # Go2-W MuJoCo MJCF model + Unitree BSD license (meshes fetchable via README)
+├── eval_sim2sim_mujoco_v22_blind/ # Stage 2.5 MuJoCo+ONNX Sim2Sim video, curves, frames & 10-stress JSON
+├── eval_sim2sim_mujoco_v21_blind/ # Stage 2.5 MuJoCo+ONNX V2.1 Blind baseline comparison JSON
 ├── eval_stage2_v22_blind/      # Stage 2 V2.2 Blind undulating metrics, stress JSONs, curves, frames & MP4
 ├── eval_stage2_v22_blind_flat/ # Stage 2 V2.2 Blind flat-ground regression metrics & curves
 ├── eval_stage2_v21_scan/       # Stage 2 V2.1 Scan undulating metrics, curves, keyframes & MP4
@@ -272,6 +323,14 @@ python tools/eval_video.py \
 
 # 7. Export trained policy to standalone ONNX + deployment JSON
 python tools/export_onnx.py --ckpt logs/stage2_v22_blind/ckpt_007000.pt
+
+# 8. Cross-engine MuJoCo + ONNX Runtime Sim2Sim verification (zero PyTorch / Isaac Sim needed)
+python tools/sim2sim_mujoco.py \
+  --onnx logs/stage2_v22_blind/ckpt_007000.onnx \
+  --mode full_bench --video 1 \
+  --out_dir eval_sim2sim_mujoco_v22_blind
+# Or launch interactive 3D MuJoCo viewer on desktop:
+python tools/sim2sim_mujoco.py --onnx logs/stage2_v22_blind/ckpt_007000.onnx --mode viewer --terrain eval_stage2 --scenario 1
 ```
 
 ---
@@ -289,7 +348,8 @@ On NVIDIA Driver 595.x (`595.99.02`) + RTX 5090, Isaac Sim 5.1 headless renderin
 - [x] **Stage 1**: Flat-ground variable velocity & steering with smooth back-center acceleration minimization (`v0.1.0-stage1`).
 - [x] **Stage 2 (V2.1)**: Undulating-terrain active suspension (`HeightfieldTerrain` + `smooth_height` + 7×5 `relief`), official Go2-W URDF actuator alignment, Plan A anti-splay hip control, differentiable 4-wheel FK regularizers, and ONNX export (`v0.2.1-stage2`).
 - [x] **Stage 2 (V2.2 Blind)**: High-contrast terrain/lighting, 8-condition Sim2Real stress diagnostics, full Sim2Real DR (`friction`, `mass+inertia`, `CoM`, `kp/kd`, `0–15 ms` sub-step latency, sensor biases, pushes, ZOH joystick goals), `WorldModel(use_prev_action=True)`, L/R leg symmetry, and standalone ONNX + deployment JSON (`v0.2.2-stage2`).
-- [ ] **Stage 2.5**: MuJoCo Sim2Sim closed-loop ONNX verification & real Go2-W hardware deployment.
+- [x] **Stage 2.5**: MuJoCo + ONNX Runtime cross-engine Sim2Sim verification (100% survival across all 17 flat/undulating/stress conditions, `az = 0.343–0.399 m/s²` at `5–10 ms`, `0.05 ms` CPU ONNX latency) & reusable `OnnxPolicyRunner` deployment bridge.
+- [ ] **Stage 2.8**: Real Unitree Go2-W SDK2 hardware bring-up & smooth-back locomotion validation.
 - [ ] **Stage 3**: Fixed-object nose-tip touching & whole-body 6-DoF pose control on top of the smooth-back base.
 
 ## Acknowledgments

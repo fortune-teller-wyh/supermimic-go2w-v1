@@ -39,3 +39,6 @@ logs/stage2_v22_blind/*
 .DS_Store
 *.swp
 *.tmp
+
+# Heavy 31 MB Go2-W MuJoCo visual meshes (see assets/go2w_mjcf/README.md to fetch)
+assets/go2w_mjcf/assets/
